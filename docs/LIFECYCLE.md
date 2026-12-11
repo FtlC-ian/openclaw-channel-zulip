@@ -57,7 +57,7 @@ Zulip's [`last_event_id`](https://zulip.com/api/get-events) acknowledges receive
 not completed agent turns. An ordered batch ledger advances only through a contiguous
 prefix of policy drops, durable admissions or duplicates; event IDs need not be consecutive.
 Full, retryable stream policy and failed resumed admissions hold that prefix. Capacity
-changes or a one-second abortable timer wake deferred polling, rather than a hot refetch.
+changes or a 30-second abortable timer wake deferred polling, rather than a hot refetch.
 
 In resumable mode, graceful stop keeps the queue and saves its safe prefix, leaving the
 unadmitted suffix on Zulip. Non-resumable mode preserves the untouched tail through the
@@ -85,6 +85,10 @@ state lock file: `node_modules/openclaw/dist/gateway-lock-CYjRlApN.mjs` and
 `gateway-lock-Iihe0f2N.mjs`, around lines 230–280 (`gateway-lock-*.mjs` on other builds).
 This is a single-host-writer prerequisite, not a plugin distributed lease. Independent
 writers outside host ownership are unsupported. No plugin schema migration is needed.
+Starting in non-resumable mode invalidates any accessible saved checkpoint before
+fresh registration, so later re-enabling continuity cannot resume a stale queue whose
+receipts were consumed by that run. Failure to invalidate fails closed. The unreferenced
+server queue expires naturally; it is not deleted through a possibly changed realm/bot.
 
 The journal's one-run broker serializes reserve/claim/accept, completion and release.
 Occupancy counts distinct physical pending, claimed, legacy and transient reserved IDs,
@@ -93,6 +97,8 @@ new admissions wait while replay can drain. The real SDK prune still applies TTL
 completed retention; its pending count limit is floored at the existing physical count
 so an overfull startup drains without count eviction. Malformed raw rows are a storage
 integrity assumption. Release/failed delivery does not free capacity; completion does.
+Raw reads do not autonomously expire rows while Full. Existing TTL pruning applies on
+journal mutations, so an unresolved Full store can require operator action even after TTL.
 
 Checkpoints bind realm origin, verified bot, registration fingerprint and queue generation.
 The safe prefix is saved before acknowledgment and every 200 events, below the 700-receipt
@@ -101,6 +107,11 @@ After five failures, the saved checkpoint is deleted before switching to non-res
 failure to invalidate cannot permit further acknowledgment. Resumable persistence errors
 never fall back to live-only delivery. Queue expiry (response or thrown error) uses one
 replacement path and logs `queue expired, gap unrecovered in Phase A`; no history is read.
+Unchanged checkpoints are not rewritten during a capacity stall. A failed final shutdown
+save retains the prior saved prefix and logs the queue ID; an existing receive-preservation
+error remains the primary failure. Reaction claims carry compatible pending-admission
+markers until enqueue succeeds, allowing uncertain claim writes or claim/enqueue crashes
+to retry without discarding permanent trigger deduplication keys.
 
 This covers still-valid saved queues, not first-start history, server expiry/overload,
 30-day pending TTL, or transactional exactly-once external effects. A full journal can

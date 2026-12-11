@@ -660,9 +660,9 @@ if state is unavailable, full, or cannot be written. At the host's per-value siz
 limit, new triggers stop rather than evicting old identities. Do not clear this
 state unless deliberately resetting repeat protection.
 
-Capacity is reserved before the trigger ledger is claimed. A failed journal write
-releases that claim for retry; a process crash between claim and enqueue can still
-lose a tap. Already
+Capacity is reserved before the trigger ledger is claimed. Pending admission keys
+remain owned across failed or uncertain writes and process restart; after durable
+enqueue, the ledger retains the permanent key but retires its pending marker. Already
 queued work retains normal durable ingress retry behavior. This is an at-most-once
 **trigger admission**, not an exactly-once guarantee for agent/tool execution.
 

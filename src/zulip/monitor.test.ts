@@ -5903,6 +5903,83 @@ describe("reaction continuation ingress", () => {
       }
     }, 30000);
 
+    it("retires a stale resumable checkpoint before a non-resumable run exceeds the completed receipt horizon", async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      state.autoAbort = false;
+      const fixture = await realIngressFixture();
+      const { openZulipQueueCheckpoint } = await import("./queue-checkpoint.js");
+      const { fingerprintZulipQueueRegistration } = await import("./client.js");
+      const checkpoint = openZulipQueueCheckpoint(state.core.state, "default")!;
+      await checkpoint.save({ version: 1, realmOrigin: new URL(state.account.baseUrl).origin, botUserId: "999",
+        registrationFingerprint: fingerprintZulipQueueRegistration({ eventTypes: ["message", "reaction"] }), queueId: "still-valid-old", lastEventId: 0 });
+      const batch = Array.from({ length: 801 }, (_, index) => ({ id: index + 1, type: "message", message: fixture.message(98700000 + index) }));
+      const queues: string[] = [];
+      let controller = new AbortController();
+      getZulipEventsWithRetryMock.mockImplementation(async (_client, params) => {
+        queues.push(params.queueId);
+        const events = batch.filter(event => event.id > params.lastEventId);
+        if (!events.length) controller.abort();
+        return { result: "success", events };
+      });
+      const runtime = { log: vi.fn(), error: vi.fn(), exit: vi.fn() };
+      let done = false;
+      let running = runMonitorOnce(controller, runtime).finally(() => { done = true; });
+      try {
+        await pumpUntil(() => done);
+        await running;
+        expect(state.core.channel.inbound.dispatch).toHaveBeenCalledTimes(801);
+        expect(await checkpoint.load()).toBeUndefined();
+        vi.stubEnv("OPENCLAW_ALLOW_MULTI_GATEWAY", "");
+        controller = new AbortController();
+        getZulipEventsWithRetryMock.mockImplementation(async (_client, params) => {
+          queues.push(params.queueId); controller.abort(); return { result: "success", events: [] };
+        });
+        done = false;
+        running = runMonitorOnce(controller, runtime).finally(() => { done = true; });
+        await pumpUntil(() => done);
+        await running;
+        expect(queues).not.toContain("still-valid-old");
+        expect(registerZulipQueueMock).toHaveBeenCalledTimes(2);
+        expect(state.core.channel.inbound.dispatch).toHaveBeenCalledTimes(801);
+      } finally {
+        controller.abort(); await running; await fixture.dispose();
+        getZulipEventsWithRetryMock.mockReset().mockImplementation(async () => ({ result: "success", events: [] }));
+      }
+    }, 30000);
+
+    it("retains the previous safe checkpoint and the primary receive error when shutdown checkpoint saving also fails", async () => {
+      vi.stubEnv("OPENCLAW_ALLOW_MULTI_GATEWAY", "");
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      state.autoAbort = false;
+      const fixture = await realIngressFixture();
+      const controller = new AbortController();
+      let failFinal = false;
+      fixture.raw.enqueue = async () => { failFinal = true; controller.abort(); throw new Error("receive write refused"); };
+      const open = state.core.state!.openKeyedStore.getMockImplementation()!;
+      state.core.state!.openKeyedStore.mockImplementation(options => {
+        const store = open(options);
+        if (options.namespace !== "zulip.queue-checkpoint.v1") return store;
+        return { ...store, update: async (...args: any[]) => {
+          if (failFinal) throw new Error("shutdown checkpoint refused");
+          return store.update(...args);
+        } };
+      });
+      const runtime = { log: vi.fn(), error: vi.fn(), exit: vi.fn() };
+      getZulipEventsWithRetryMock.mockImplementationOnce(async () => ({ result: "success", events: [{ id: 1, type: "message", message: fixture.message(98800000) }] }));
+      let done = false;
+      const settled = runMonitorOnce(controller, runtime).catch(error => error).finally(() => { done = true; });
+      try {
+        await pumpUntil(() => done);
+        expect((await settled).message).toContain("Zulip aborted receive preservation failed");
+        expect((await settled).message).toContain("receive write refused");
+        expect(runtime.error).toHaveBeenCalledWith(expect.stringContaining("shutdown checkpoint failed, previous saved prefix remains"));
+        expect(deleteZulipQueueMock).not.toHaveBeenCalled();
+        const { openZulipQueueCheckpoint } = await import("./queue-checkpoint.js");
+        expect((await openZulipQueueCheckpoint(state.core.state, "default")!.load())?.lastEventId).toBe(0);
+        expect(await fixture.raw.listPending({ limit: "all" })).toEqual([]);
+      } finally { controller.abort(); await settled; await fixture.dispose(); }
+    });
+
     it("bounds an 800-event batch at the 200-event checkpoint failure and resumes without redispatching completed receipts", async () => {
       vi.stubEnv("OPENCLAW_ALLOW_MULTI_GATEWAY", "");
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
@@ -5994,7 +6071,7 @@ describe("reaction continuation ingress", () => {
       } finally { await fixture.dispose(); }
     });
 
-    it("keeps a reaction unclaimed at Full, releases a failed admission claim, and admits once across retry and restart", async () => {
+    it.each(["enqueue", "unknown claim"])("keeps a reaction unclaimed at Full and resumes its owned pending admission across %s failure and restart", async fault => {
       vi.stubEnv("OPENCLAW_ALLOW_MULTI_GATEWAY", "");
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       state.autoAbort = false;
@@ -6013,10 +6090,22 @@ describe("reaction continuation ingress", () => {
       });
       const enqueue = fixture.raw.enqueue;
       let fail = true;
-      fixture.raw.enqueue = async (...args: any[]) => {
-        if (fail) { fail = false; throw new Error("reaction write unavailable"); }
-        return enqueue(...args);
-      };
+      if (fault === "enqueue") fixture.raw.enqueue = async (...args: any[]) => {
+          if (fail) { fail = false; throw new Error("reaction write unavailable"); }
+          return enqueue(...args);
+        };
+      else {
+        const open = state.core.state!.openKeyedStore.getMockImplementation()!;
+        state.core.state!.openKeyedStore.mockImplementation(options => {
+          const store = open(options);
+          if (options.namespace !== "zulip.reaction-triggers.v1") return store;
+          return { ...store, update: async (...args: any[]) => {
+            const result = await store.update(...args);
+            if (fail && result) { fail = false; throw new Error("reaction write unavailable"); }
+            return result;
+          } };
+        });
+      }
       state.core.channel.reply.dispatchReplyWithBufferedBlockDispatcher.mockRejectedValue(new Error("synthetic retryable delivery"));
       const { monitorZulipProvider } = await import("./monitor.js");
       const runtime = { log: vi.fn(), error: vi.fn(), exit: vi.fn() };
@@ -6029,10 +6118,17 @@ describe("reaction continuation ingress", () => {
         expect(fail).toBe(true);
         await fixture.journal.complete(old);
         await pumpUntil(() => runtime.error.mock.calls.some(([line]) => line.includes("reaction write unavailable")));
-        expect((await ledger.entries())[0]?.value.keys).toEqual([]);
+        expect((await ledger.entries())[0].value.keys).toHaveLength(1);
+        expect((await ledger.entries())[0].value.pendingAdmissions).toHaveLength(1);
         expect(cursors.every(cursor => cursor === 0)).toBe(true);
+        if (fault === "unknown claim") {
+          controller.abort(); await running;
+          controller = new AbortController();
+          running = monitorZulipProvider({ config: state.core.config, abortSignal: controller.signal, runtime });
+        }
         await pumpUntil(() => cursors.includes(reaction.id));
         expect((await ledger.entries())[0].value.keys).toHaveLength(1);
+        expect((await ledger.entries())[0].value.pendingAdmissions).toEqual([]);
         expect(fixture.admissions).toHaveLength(251);
         controller.abort(); await running;
         controller = new AbortController();

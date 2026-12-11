@@ -3,8 +3,8 @@ import { zulipProgressCards } from "./progress-card.js";
 import { fetchTopicHistory, resolveTopicHistoryConfig, shouldFetchTopicHistory } from "./topic-history.js";
 import { startDurableBindings, durableBindings, bindingScope, type DurableRecord } from "./durable-bindings.js";
 import { ZulipConnection } from "./connection.js";
-import { buildReactionContinuation, claimReactionTrigger } from "./reaction-triggers.js";
-import { hasAtomicMutations, openCompatibleKeyedStore, updateKeyedStore } from "./keyed-store.js";
+import { buildReactionContinuation, claimReactionTrigger, finishReactionTriggerAdmission } from "./reaction-triggers.js";
+import { hasAtomicMutations, openCompatibleKeyedStore } from "./keyed-store.js";
 import { openZulipQueueCheckpoint } from "./queue-checkpoint.js";
 import { fingerprintZulipQueueRegistration } from "./client.js";
 import fs from "node:fs/promises";
@@ -2275,7 +2275,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
     }
   })();
   const pendingReceiveCheckpoints = new Set<Promise<void>>();
-  const reactionLedger = openCompatibleKeyedStore<{ keys: string[] }>(core.state, {
+  const reactionLedger = openCompatibleKeyedStore<{ keys: string[]; pendingAdmissions?: string[] }>(core.state, {
     namespace: "zulip.reaction-triggers.v1", maxEntries: 10, overflowPolicy: "reject-new",
   });
   if (account.config.reactionTriggers?.enabled && (!durableInboundJournal || !hasAtomicMutations(reactionLedger))) {
@@ -2286,13 +2286,14 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
     streams: registrationStreams,
     idleTimeoutSeconds: account.config.eventQueue?.idleTimeoutSeconds,
   };
-  const checkpointStore = process.env.OPENCLAW_ALLOW_MULTI_GATEWAY === "1" ? undefined : openZulipQueueCheckpoint(core.state, account.accountId);
+  const checkpointStore = openZulipQueueCheckpoint(core.state, account.accountId);
   let continuityMode: "resumable" | "non-resumable" = process.env.OPENCLAW_ALLOW_MULTI_GATEWAY !== "1" &&
     checkpointStore && durableInboundJournal?.rawReadsAvailable ? "resumable" : "non-resumable";
   if (continuityMode === "non-resumable") runtime.log?.("zulip: queue continuity non-resumable (requires single gateway, durable checkpoint and raw ingress reads)");
   const checkpointIdentity = { version: 1 as const, realmOrigin: new URL(baseUrl).origin, botUserId: String(botUserId),
     registrationFingerprint: fingerprintZulipQueueRegistration(registration) };
   let savedCheckpoint = continuityMode === "resumable" ? await checkpointStore!.load() : undefined;
+  if (continuityMode === "non-resumable" && checkpointStore) await checkpointStore.disable();
   const matchingCheckpoint = savedCheckpoint && savedCheckpoint.realmOrigin === checkpointIdentity.realmOrigin &&
     savedCheckpoint.botUserId === checkpointIdentity.botUserId && savedCheckpoint.registrationFingerprint === checkpointIdentity.registrationFingerprint;
   const queue = matchingCheckpoint ? savedCheckpoint! : await registerZulipQueue(client, registration);
@@ -2305,6 +2306,9 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
   let checkpointFailures = 0;
   const saveCheckpoint = async (): Promise<boolean> => {
     if (continuityMode !== "resumable") return true;
+    if (savedCheckpoint?.queueId === queueId && savedCheckpoint.lastEventId === lastEventId &&
+      savedCheckpoint.realmOrigin === checkpointIdentity.realmOrigin && savedCheckpoint.botUserId === checkpointIdentity.botUserId &&
+      savedCheckpoint.registrationFingerprint === checkpointIdentity.registrationFingerprint) return true;
     while (!opts.abortSignal?.aborted) {
       try {
         const value = { ...checkpointIdentity, queueId, lastEventId };
@@ -2317,7 +2321,8 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
         runtime.error?.(`zulip: queue checkpoint save failed; admissions paused: ${String(error)}`);
         checkpointFailures++;
         if (checkpointFailures >= 5) {
-          await checkpointStore!.disable();
+          try { await checkpointStore!.disable(); }
+          catch (cause) { throw new Error("Queue checkpoint invalidation failed; acknowledgment remains paused", { cause }); }
           continuityMode = "non-resumable";
           runtime.error?.("zulip: queue checkpoint failed five times; switching to non-resumable mode for this run");
           return false;
@@ -2676,7 +2681,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
                 typeof message.timestamp === "number" ? message.timestamp * 1000 : Date.now(),
             },
             message.reactionTriggerKey ? async () => {
-              reactionClaimed = await claimReactionTrigger(reactionLedger!, bindingScope(client) + ":" + account.accountId, message.reactionTriggerKey!);
+              reactionClaimed = await claimReactionTrigger(reactionLedger!, bindingScope(client) + ":" + account.accountId, message.reactionTriggerKey!, true);
               return reactionClaimed;
             } : undefined,
           );
@@ -2686,6 +2691,10 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
             return "deferred";
           }
           durableAccepted = accepted.kind === "accepted";
+          if (message.reactionTriggerKey && reactionClaimed) {
+            await finishReactionTriggerAdmission(reactionLedger!, bindingScope(client) + ":" + account.accountId, message.reactionTriggerKey);
+            if (accepted.kind === "pending") schedulePendingDurableReplay(acceptedDurableId);
+          }
           if (
             accepted.kind === "pending" &&
             "retryInProcess" in accepted &&
@@ -2696,10 +2705,6 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
           onReceiveCheckpoint();
           return durableAccepted ? "admitted" : "duplicate";
         } catch (err) {
-          if (reactionClaimed && reactionLedger) {
-            await updateKeyedStore(reactionLedger, bindingScope(client) + ":" + account.accountId,
-              current => current ? { keys: current.keys.filter(key => key !== message.reactionTriggerKey) } : undefined);
-          }
           if (opts.abortSignal?.aborted || monitorReactionShutdownStarted) {
             throw new ZulipAbortPreservationError(err);
           }
@@ -2914,7 +2919,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
         // Wait before advancing the event cursor so a full account backpressures polling.
         for (const [eventIndex, event] of events.entries()) {
           if (batchDeferred) break;
-          if (unsavedPrefixEvents + ledger.length - prefixIndex >= 200) {
+          if (continuityMode === "resumable" && unsavedPrefixEvents + ledger.length - prefixIndex >= 200) {
             await Promise.all(Array.from(pendingReceiveCheckpoints));
             if (!await saveCheckpoint()) break;
           }
@@ -3039,7 +3044,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
         await Promise.all(Array.from(pendingReceiveCheckpoints));
         if (batchDeferred && !opts.abortSignal?.aborted) {
           await saveCheckpoint();
-          if (durableInboundJournal) await durableInboundJournal.waitForCapacityChange(opts.abortSignal, 1000);
+          if (durableInboundJournal) await durableInboundJournal.waitForCapacityChange(opts.abortSignal);
           else await delay(1000, opts.abortSignal);
         }
       } catch (err) {
@@ -3082,8 +3087,13 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
     await cleanupActiveReactionLifecycles();
     activeMonitorReactionCleanups.delete(cleanupActiveReactionLifecycles);
     if (continuityMode === "resumable") {
-      await checkpointStore!.save({ ...checkpointIdentity, queueId, lastEventId }, savedCheckpoint?.queueId);
-      runtime.log?.(`zulip: retaining resumable queue ${queueId} at ${lastEventId}`);
+      try {
+        await checkpointStore!.save({ ...checkpointIdentity, queueId, lastEventId }, savedCheckpoint?.queueId);
+        runtime.log?.(`zulip: retaining resumable queue ${queueId} at ${lastEventId}`);
+      } catch (error) {
+        runtime.error?.(`zulip: retaining queue ${queueId}; shutdown checkpoint failed, previous saved prefix remains: ${String(error)}`);
+        if (!abortedMessagePreservationFailed) throw error;
+      }
     } else if (abortedMessagePreservationFailed || persistingStoppedBatch) {
       runtime.error?.(`zulip: retaining unacknowledged queue ${queueId} after failed durable shutdown preservation`);
     } else {

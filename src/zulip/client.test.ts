@@ -13,6 +13,7 @@ import {
   getZulipEventsWithRetry,
   fetchZulipMessages,
   registerZulipQueue,
+  fingerprintZulipQueueRegistration,
   removeZulipReaction,
   searchZulipMessages,
   sendZulipStreamMessage,
@@ -63,6 +64,12 @@ describe("resource ID validation", () => {
 });
 
 describe("registerZulipQueue", () => {
+  it("fingerprints actual registration parameters, canonicalizing event types but not local stream policy", () => {
+    const fingerprint = fingerprintZulipQueueRegistration({ eventTypes: ["message", "reaction"], streams: ["a"] });
+    expect(fingerprintZulipQueueRegistration({ eventTypes: ["reaction", "message"], streams: ["b"] })).toBe(fingerprint);
+    expect(fingerprintZulipQueueRegistration({ eventTypes: ["message"] })).not.toBe(fingerprint);
+    expect(fingerprintZulipQueueRegistration({ eventTypes: ["message", "reaction"], idleTimeoutSeconds: 1 })).not.toBe(fingerprint);
+  });
   it("does not narrow a single configured stream out of direct-message events", async () => {
     const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(
       jsonResponse({
@@ -90,11 +97,23 @@ describe("registerZulipQueue", () => {
     expect(url).toBe("https://zulip.example.test/api/v1/register");
     expect(body.get("event_types")).toBe('["message"]');
     expect(body.get("all_public_streams")).toBe("true");
+    expect(body.get("idle_queue_timeout")).toBe("43200");
     expect(JSON.parse(body.get("client_capabilities")!)).toEqual({
       notification_settings_null: false,
       empty_topic_name: true,
     });
     expect(body.has("narrow")).toBe(false);
+  });
+
+  it("requests the configured idle timeout and reports the server's effective value", async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(jsonResponse({
+      result: "success", queue_id: "q", last_event_id: -1, idle_queue_timeout_secs: 7200,
+    }));
+    const client = createZulipClient({ baseUrl: "https://zulip.example", email: "bot@example.test", apiKey: "test", fetchImpl });
+    await expect(registerZulipQueue(client, { idleTimeoutSeconds: 8000 })).resolves.toEqual({
+      queueId: "q", lastEventId: -1, idleTimeoutSeconds: 7200,
+    });
+    expect(new URLSearchParams(String(fetchImpl.mock.calls[0][1]?.body)).get("idle_queue_timeout")).toBe("8000");
   });
 });
 

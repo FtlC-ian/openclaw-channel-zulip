@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Resume a still-valid saved Zulip event queue across monitor restarts, requesting a 12-hour idle lifetime by default (`eventQueue.idleTimeoutSeconds`, 1–604800). Expired queues explicitly report an unrecovered gap; no historical scan is performed.
+- Serialize durable inbound admissions at 250 unresolved entries, pause acknowledgments at an unadmitted suffix, and checkpoint ordered progress every 200 events. Reaction triggers reserve capacity before claiming their admission identity.
+
 ## 2026.11.4
 
 ### Fixes

@@ -1,4 +1,5 @@
 import { validateZulipResourceId } from "./resource-id.js";
+import { createHash } from "node:crypto";
 
 export type ZulipClient = {
   baseUrl: string;
@@ -418,15 +419,15 @@ export async function fetchZulipStream(
   };
 }
 
-export async function registerZulipQueue(
-  client: ZulipClient,
-  params: {
+export type ZulipQueueRegistration = {
     eventTypes?: string[];
     streams?: string[];
-  },
-): Promise<{ queueId: string; lastEventId: number }> {
+    idleTimeoutSeconds?: number;
+};
+
+export function zulipQueueRegistrationBody(params: ZulipQueueRegistration): URLSearchParams {
   const body = new URLSearchParams();
-  const eventTypes = params.eventTypes ?? ["message"];
+  const eventTypes = [...(params.eventTypes ?? ["message"])].sort();
   body.set("event_types", JSON.stringify(eventTypes));
   // Zulip requires notification_settings_null when capabilities are provided;
   // false preserves its default notification format while enabling empty topics.
@@ -435,9 +436,20 @@ export async function registerZulipQueue(
   // A stream narrow excludes direct messages. Receive DMs plus subscribed/private and
   // public stream messages, then enforce configured stream and topic policy client-side.
   body.set("all_public_streams", "true");
+  body.set("idle_queue_timeout", String(params.idleTimeoutSeconds ?? 43200));
+  return body;
+}
+
+export function fingerprintZulipQueueRegistration(params: ZulipQueueRegistration): string {
+  return createHash("sha256").update(zulipQueueRegistrationBody(params).toString()).digest("hex");
+}
+
+export async function registerZulipQueue(client: ZulipClient, params: ZulipQueueRegistration
+): Promise<{ queueId: string; lastEventId: number; idleTimeoutSeconds?: number }> {
+  const body = zulipQueueRegistrationBody(params);
 
   const payload = await client.request<
-    ZulipApiResponse & { queue_id?: string; last_event_id?: number }
+    ZulipApiResponse & { queue_id?: string; last_event_id?: number; idle_queue_timeout_secs?: number }
   >("/register", { method: "POST", body: body.toString() });
   assertSuccess(payload, "Zulip /register failed");
   if (!payload.queue_id) {
@@ -446,6 +458,7 @@ export async function registerZulipQueue(
   return {
     queueId: payload.queue_id,
     lastEventId: payload.last_event_id ?? -1,
+    ...(payload.idle_queue_timeout_secs === undefined ? {} : { idleTimeoutSeconds: payload.idle_queue_timeout_secs }),
   };
 }
 

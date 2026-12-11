@@ -16,11 +16,22 @@ export function reactionTriggerApprovalCollision(config: Pick<ZulipAccountConfig
     .some(raw => resolveZulipReactionSpec(raw).emojiName === emoji);
 }
 
-export type ReactionTriggerLedger = ConditionalStore<{ keys: string[] }>;
+export type ReactionTriggerLedger = ConditionalStore<{ keys: string[]; pendingAdmissions?: string[] }>;
 
-export async function claimReactionTrigger(ledger: ReactionTriggerLedger, scope: string, key: string): Promise<boolean> {
-  return updateKeyedStore(ledger, scope, current => current?.keys.includes(key)
-    ? undefined : { keys: [...(current?.keys ?? []), key] });
+export async function claimReactionTrigger(ledger: ReactionTriggerLedger, scope: string, key: string, pendingAdmission = false): Promise<boolean> {
+  let owned = false;
+  const claimed = await updateKeyedStore(ledger, scope, current => {
+    owned = pendingAdmission && current?.pendingAdmissions?.includes(key) === true;
+    if (current?.keys.includes(key)) return undefined;
+    return { ...current, keys: [...(current?.keys ?? []), key],
+      ...(pendingAdmission ? { pendingAdmissions: [...(current?.pendingAdmissions ?? []), key] } : {}) };
+  });
+  return claimed || owned;
+}
+
+export async function finishReactionTriggerAdmission(ledger: ReactionTriggerLedger, scope: string, key: string): Promise<void> {
+  await updateKeyedStore(ledger, scope, current => current?.pendingAdmissions?.includes(key)
+    ? { ...current, pendingAdmissions: current.pendingAdmissions.filter(candidate => candidate !== key) } : undefined);
 }
 
 export async function buildReactionContinuation(params: {

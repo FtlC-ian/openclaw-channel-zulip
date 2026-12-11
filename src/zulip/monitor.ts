@@ -3,8 +3,10 @@ import { zulipProgressCards } from "./progress-card.js";
 import { fetchTopicHistory, resolveTopicHistoryConfig, shouldFetchTopicHistory } from "./topic-history.js";
 import { startDurableBindings, durableBindings, bindingScope, type DurableRecord } from "./durable-bindings.js";
 import { ZulipConnection } from "./connection.js";
-import { buildReactionContinuation, claimReactionTrigger } from "./reaction-triggers.js";
+import { buildReactionContinuation, claimReactionTrigger, finishReactionTriggerAdmission } from "./reaction-triggers.js";
 import { hasAtomicMutations, openCompatibleKeyedStore } from "./keyed-store.js";
+import { openZulipQueueCheckpoint } from "./queue-checkpoint.js";
+import { fingerprintZulipQueueRegistration } from "./client.js";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type {
@@ -474,6 +476,8 @@ class ZulipAbortPreservationError extends Error {
 }
 
 const ABORTED_INBOUND_MESSAGE = Symbol("aborted-inbound-message");
+const DEFERRED_INBOUND_MESSAGE = Symbol("deferred-inbound-message");
+type InboundAdmission = "admitted" | "duplicate" | "deferred";
 const RETRYABLE_INBOUND_MESSAGE = Symbol("retryable-inbound-message");
 const RETRYABLE_STREAM_POLICY = Symbol("retryable-stream-policy");
 const HANDLED_INBOUND_MESSAGE = Symbol("handled-inbound-message");
@@ -693,6 +697,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
   });
 
   let stopApprovalObserver = () => {};
+  let approvalRestorationReady = false;
 
   const activeMessageTasks = new Set<Promise<void>>();
   let inFlightMessages = 0;
@@ -844,7 +849,8 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
       skipRecentDedupe?: boolean;
       streamDecision?: InboundStreamDecision;
       replay?: boolean;
-      acceptInbound?: () => Promise<boolean>;
+      acceptInbound?: () => Promise<InboundAdmission>;
+      preserveOnly?: boolean;
       releaseSlot?: () => void;
     } = {},
   ) => {
@@ -867,7 +873,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
     const thinkingPlaceholderText = thinkingPlaceholderConfig?.text?.trim() || "Thinking…";
     const thinkingPlaceholderErrorText =
       thinkingPlaceholderConfig?.errorText?.trim() || "I couldn't complete that response.";
-    if (opts.abortSignal?.aborted || monitorReactionShutdownStarted) {
+    if (!options.preserveOnly && (opts.abortSignal?.aborted || monitorReactionShutdownStarted)) {
       return ABORTED_INBOUND_MESSAGE;
     }
     const messageId = String(message.id ?? "");
@@ -875,7 +881,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
       return;
     }
     const dedupeKey = messageAccount.accountId + ":" + (message.reactionTriggerKey ?? messageId);
-    if (!options.skipRecentDedupe && recentInboundMessages.check(dedupeKey)) {
+    if (!options.skipRecentDedupe && !options.acceptInbound && recentInboundMessages.check(dedupeKey)) {
       return;
     }
 
@@ -1015,37 +1021,14 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
         ? dmPolicy === "open" || senderAllowedForCommands
         : commandGate.commandAuthorized;
 
+    const needsPairing = kind === "dm" && dmPolicy === "pairing" && !senderAllowedForCommands && !isQuestionControl;
     if (kind === "dm") {
       if (dmPolicy === "disabled") {
         logVerboseMessage(`zulip: drop dm (dmPolicy=disabled sender=${senderIdentity})`);
         return;
       }
-      if (dmPolicy !== "open" && !senderAllowedForCommands) {
-        if (dmPolicy === "pairing" && !isQuestionControl) {
-          const { code, created } = await pairing.upsertPairingRequest({
-            id: senderIdentity,
-            meta: { name: senderName },
-          });
-          logVerboseMessage(`zulip: pairing request sender=${senderIdentity} created=${created}`);
-          if (created) {
-            try {
-              await sendMessageZulip(
-                `user:${senderIdentity}`,
-                core.channel.pairing.buildPairingReply({
-                  channel: "zulip",
-                  idLine: `Your Zulip email: ${senderIdentity}`,
-                  code,
-                }),
-                { cfg, accountId: messageAccount.accountId },
-              );
-              opts.statusSink?.({ lastOutboundAt: Date.now() });
-            } catch (err) {
-              logVerboseMessage(`zulip: pairing reply failed for ${senderIdentity}: ${String(err)}`);
-            }
-          }
-        } else {
-          logVerboseMessage(`zulip: drop dm sender=${senderIdentity} (dmPolicy=${dmPolicy})`);
-        }
+      if (dmPolicy !== "open" && !senderAllowedForCommands && !needsPairing) {
+        logVerboseMessage(`zulip: drop dm sender=${senderIdentity} (dmPolicy=${dmPolicy})`);
         return;
       }
     } else {
@@ -1079,7 +1062,56 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
       return;
     }
 
+    const replayedApprovalControl = options.replay && /^\/approve\s+\S+\s+(allow-once|allow-always|deny)$/u.test(approvalCommandText);
+    if (replayedApprovalControl && !approvalRestorationReady) throw new Error("Approval restoration unavailable; retain replayed control for retry");
+    const isApprovalControl = replayedApprovalControl || zulipApprovalReactions.recognizesCommand({
+      accountId: account.accountId, text: approvalCommandText, botUserId: String(botUserId), botEmail,
+    });
+    const earlyAction = needsPairing || isApprovalControl || isQuestionControl;
+    const shouldRequireMention =
+      kind !== "dm" &&
+      core.channel.groups.resolveRequireMention({
+        cfg,
+        channel: "zulip",
+        accountId: messageAccount.accountId,
+        groupId: channelId,
+        requireMentionOverride: inboundStreamPolicy?.requireMention ?? messageAccount.requireMention,
+      });
+    const shouldBypassMention =
+      isControlCommand && shouldRequireMention && !wasMentioned && commandAuthorized;
+    const effectiveWasMentioned = wasMentioned || shouldBypassMention || oncharTriggered;
+    const canDetectMention = true;
+    const shouldApplyOncharGate =
+      oncharEnabled && (kind === "dm" || inboundStreamPolicy?.requireMention !== false);
+    const bodySource = oncharTriggered ? oncharResult.stripped : rawText;
+    const bodyText = normalizeMention(bodySource, botUsername);
+    const passesMessageGates =
+      !(shouldApplyOncharGate && !oncharTriggered && !wasMentioned && !isControlCommand) &&
+      !(shouldRequireMention && !effectiveWasMentioned) && Boolean(bodyText);
+    if (!earlyAction && !passesMessageGates) return;
+
+    if (options.acceptInbound) {
+      const admission = await options.acceptInbound();
+      if (admission === "deferred") return DEFERRED_INBOUND_MESSAGE;
+      if (admission === "duplicate") return;
+    }
+    if (options.preserveOnly) return;
     if (opts.abortSignal?.aborted || monitorReactionShutdownStarted) return ABORTED_INBOUND_MESSAGE;
+    if (needsPairing) {
+      const { code, created } = await pairing.upsertPairingRequest({ id: senderIdentity, meta: { name: senderName } });
+      logVerboseMessage(`zulip: pairing request sender=${senderIdentity} created=${created}`);
+      if (created) {
+        try {
+          await sendMessageZulip(`user:${senderIdentity}`, core.channel.pairing.buildPairingReply({
+            channel: "zulip", idLine: `Your Zulip email: ${senderIdentity}`, code,
+          }), { cfg, accountId: messageAccount.accountId });
+          opts.statusSink?.({ lastOutboundAt: Date.now() });
+        } catch (err) {
+          logVerboseMessage(`zulip: pairing reply failed for ${senderIdentity}: ${String(err)}`);
+        }
+      }
+      return;
+    }
     if (await zulipApprovalReactions.command({
       cfg,
       getConfig: opts.getConfig,
@@ -1091,6 +1123,10 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
       botUserId: String(botUserId),
       botEmail,
     })) return;
+    if (replayedApprovalControl) {
+      await zulipApprovalReactions.replayUnboundCommand({ cfg: opts.getConfig?.() ?? cfg, getConfig: opts.getConfig, accountId: account.accountId, senderId: senderIdentity, text: approvalCommandText, abortSignal: opts.abortSignal, log: message => runtime.log?.(message) });
+      return;
+    }
 
     const questionControl = await zulipQuestionZformStore.intercept({
       message: questionMessage,
@@ -1113,42 +1149,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
       return;
     }
 
-    const shouldRequireMention =
-      kind !== "dm" &&
-      core.channel.groups.resolveRequireMention({
-        cfg,
-        channel: "zulip",
-        accountId: messageAccount.accountId,
-        groupId: channelId,
-        requireMentionOverride: inboundStreamPolicy?.requireMention ?? messageAccount.requireMention,
-      });
-    const shouldBypassMention =
-      isControlCommand && shouldRequireMention && !wasMentioned && commandAuthorized;
-    const effectiveWasMentioned = wasMentioned || shouldBypassMention || oncharTriggered;
-    const canDetectMention = true;
-
-    const shouldApplyOncharGate =
-      oncharEnabled && (kind === "dm" || inboundStreamPolicy?.requireMention !== false);
-    if (shouldApplyOncharGate && !oncharTriggered && !wasMentioned && !isControlCommand) {
-      return;
-    }
-
-    if (kind !== "dm" && shouldRequireMention) {
-      if (!effectiveWasMentioned) {
-        return;
-      }
-    }
-
-    const bodySource = oncharTriggered ? oncharResult.stripped : rawText;
-    const bodyText = normalizeMention(bodySource, botUsername);
-    if (!bodyText) {
-      return;
-    }
-
-    if (options.acceptInbound && !await options.acceptInbound()) {
-      return;
-    }
-
+    if (!passesMessageGates) return;
     const uploadUrls = extractZulipUploadUrls(message.content ?? "", baseUrl);
     const mediaPaths: string[] = [];
     const mediaTypes: string[] = [];
@@ -2267,21 +2268,72 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
     }
   })();
   const pendingReceiveCheckpoints = new Set<Promise<void>>();
-  const reactionLedger = openCompatibleKeyedStore<{ keys: string[] }>(core.state, {
+  const reactionLedger = openCompatibleKeyedStore<{ keys: string[]; pendingAdmissions?: string[] }>(core.state, {
     namespace: "zulip.reaction-triggers.v1", maxEntries: 10, overflowPolicy: "reject-new",
   });
   if (account.config.reactionTriggers?.enabled && (!durableInboundJournal || !hasAtomicMutations(reactionLedger))) {
     throw new Error("reactionTriggers requires durable ingress and atomic plugin state updates");
   }
-  const queue = await registerZulipQueue(client, {
+  const registration = {
     eventTypes: ["message", "reaction"],
     streams: registrationStreams,
-  });
+    idleTimeoutSeconds: account.config.eventQueue?.idleTimeoutSeconds,
+  };
+  const checkpointStore = openZulipQueueCheckpoint(core.state, account.accountId);
+  let continuityMode: "resumable" | "non-resumable" = process.env.OPENCLAW_ALLOW_MULTI_GATEWAY !== "1" &&
+    checkpointStore && durableInboundJournal?.rawReadsAvailable ? "resumable" : "non-resumable";
+  if (continuityMode === "non-resumable") runtime.log?.("zulip: queue continuity non-resumable (requires single gateway, durable checkpoint and raw ingress reads)");
+  const checkpointIdentity = { version: 1 as const, realmOrigin: new URL(baseUrl).origin, botUserId: String(botUserId),
+    registrationFingerprint: fingerprintZulipQueueRegistration(registration) };
+  let savedCheckpoint = continuityMode === "resumable" ? await checkpointStore!.load() : undefined;
+  if (continuityMode === "non-resumable" && checkpointStore) await checkpointStore.disable();
+  const matchingCheckpoint = savedCheckpoint && savedCheckpoint.realmOrigin === checkpointIdentity.realmOrigin &&
+    savedCheckpoint.botUserId === checkpointIdentity.botUserId && savedCheckpoint.registrationFingerprint === checkpointIdentity.registrationFingerprint;
+  const queue = matchingCheckpoint ? savedCheckpoint! : await registerZulipQueue(client, registration);
   let queueId = queue.queueId;
   const connection = new ZulipConnection(account.accountId, client, opts.getConfig ?? (() => cfg), opts.abortSignal, cfg);
   let lastEventId = queue.lastEventId;
   let pollBackoffMs = 0;
   let persistingStoppedBatch = false;
+  let unsavedPrefixEvents = 0;
+  let checkpointFailures = 0;
+  const saveCheckpoint = async (): Promise<boolean> => {
+    if (continuityMode !== "resumable") return true;
+    if (savedCheckpoint?.queueId === queueId && savedCheckpoint.lastEventId === lastEventId &&
+      savedCheckpoint.realmOrigin === checkpointIdentity.realmOrigin && savedCheckpoint.botUserId === checkpointIdentity.botUserId &&
+      savedCheckpoint.registrationFingerprint === checkpointIdentity.registrationFingerprint) return true;
+    while (!opts.abortSignal?.aborted) {
+      try {
+        const value = { ...checkpointIdentity, queueId, lastEventId };
+        await checkpointStore!.save(value, savedCheckpoint?.queueId);
+        savedCheckpoint = value;
+        unsavedPrefixEvents = 0;
+        checkpointFailures = 0;
+        return true;
+      } catch (error) {
+        runtime.error?.(`zulip: queue checkpoint save failed; admissions paused: ${String(error)}`);
+        checkpointFailures++;
+        if (checkpointFailures >= 5) {
+          try { await checkpointStore!.disable(); }
+          catch (cause) { throw new Error("Queue checkpoint invalidation failed; acknowledgment remains paused", { cause }); }
+          continuityMode = "non-resumable";
+          runtime.error?.("zulip: queue checkpoint failed five times; switching to non-resumable mode for this run");
+          return false;
+        }
+        await delay(Math.min(30000, 1000 * 2 ** (checkpointFailures - 1)), opts.abortSignal);
+      }
+    }
+    return false;
+  };
+  await saveCheckpoint();
+  const replaceQueue = async () => {
+    runtime.log?.("zulip: queue expired, gap unrecovered in Phase A; re-registering");
+    const replacement = await registerZulipQueue(client, registration);
+    queueId = replacement.queueId;
+    lastEventId = replacement.lastEventId;
+    await saveCheckpoint();
+    runtime.log?.(`zulip event queue re-registered: ${queueId}`);
+  };
 
   runtime.log?.(`zulip event queue registered: ${queueId}`);
 
@@ -2340,7 +2392,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
     options: {
       replay?: boolean;
       streamDecision?: InboundStreamDecision;
-      acceptInbound?: () => Promise<boolean>;
+      acceptInbound?: () => Promise<InboundAdmission>;
       durableAccepted?: () => boolean;
       releaseSlot?: () => void;
     } = {},
@@ -2353,6 +2405,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
         acceptInbound: options.acceptInbound,
         releaseSlot: options.releaseSlot,
       });
+      if (outcome === DEFERRED_INBOUND_MESSAGE) return "pending-delivery";
       if (outcome === ABORTED_INBOUND_MESSAGE && options.acceptInbound && options.durableAccepted?.() !== true) {
         await options.acceptInbound();
       }
@@ -2586,7 +2639,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
     message: ZulipMessage,
     queueEventId: number | undefined,
     streamResolution: InboundStreamResolution | undefined,
-    onReceiveCheckpoint: () => void,
+    onReceiveCheckpoint: (result?: InboundAdmission) => void,
     releaseSlot: () => void,
   ): Promise<void> => {
     const messageId = String(message.id ?? "");
@@ -2598,7 +2651,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
       queueEventId !== undefined ? { queueEventId } : undefined;
     let durableId: string | undefined;
     let durableAccepted = false;
-    let acceptInbound: (() => Promise<boolean>) | undefined;
+    let acceptInbound: (() => Promise<InboundAdmission>) | undefined;
     if (durableInboundJournal && messageId) {
       const acceptedDurableId = createZulipDurableInboundMessageId({
         accountId: account.accountId,
@@ -2606,13 +2659,9 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
         messageId: message.reactionTriggerKey ?? messageId,
       });
       durableId = acceptedDurableId;
-      acceptInbound = async (): Promise<boolean> => {
+      acceptInbound = async (): Promise<InboundAdmission> => {
+        let reactionClaimed = false;
         try {
-          if (message.reactionTriggerKey) {
-            if (!reactionLedger || !hasAtomicMutations(reactionLedger)) return false;
-            const claimed = await claimReactionTrigger(reactionLedger, bindingScope(client) + ":" + account.accountId, message.reactionTriggerKey);
-            if (!claimed) return false;
-          }
           const accepted = await durableInboundJournal.accept(
             acceptedDurableId,
             {
@@ -2624,8 +2673,21 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
               receivedAt:
                 typeof message.timestamp === "number" ? message.timestamp * 1000 : Date.now(),
             },
+            message.reactionTriggerKey ? async () => {
+              reactionClaimed = await claimReactionTrigger(reactionLedger!, bindingScope(client) + ":" + account.accountId, message.reactionTriggerKey!, true);
+              return reactionClaimed;
+            } : undefined,
           );
+          if (accepted.kind === "full") {
+            onReceiveCheckpoint("deferred");
+            if (opts.abortSignal?.aborted || monitorReactionShutdownStarted) throw new ZulipAbortPreservationError("ingress full");
+            return "deferred";
+          }
           durableAccepted = accepted.kind === "accepted";
+          if (message.reactionTriggerKey && reactionClaimed) {
+            await finishReactionTriggerAdmission(reactionLedger!, bindingScope(client) + ":" + account.accountId, message.reactionTriggerKey);
+            if (accepted.kind === "pending") schedulePendingDurableReplay(acceptedDurableId);
+          }
           if (
             accepted.kind === "pending" &&
             "retryInProcess" in accepted &&
@@ -2634,14 +2696,18 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
             schedulePendingDurableReplay(acceptedDurableId);
           }
           onReceiveCheckpoint();
-          return durableAccepted;
+          return durableAccepted ? "admitted" : "duplicate";
         } catch (err) {
           if (opts.abortSignal?.aborted || monitorReactionShutdownStarted) {
             throw new ZulipAbortPreservationError(err);
           }
-          if (message.reactionTriggerKey) throw err;
+          if (continuityMode === "resumable" || message.reactionTriggerKey) {
+            runtime.error?.(`zulip: durable inbound deferred: ${String(err)}`);
+            onReceiveCheckpoint("deferred");
+            return "deferred";
+          }
           runtime.log?.(`zulip: failed persisting durable inbound; delivering live: ${String(err)}`);
-          return true;
+          return "admitted";
         }
       };
     }
@@ -2665,6 +2731,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
       return;
     }
     if (streamDecision === RETRYABLE_STREAM_POLICY) {
+      onReceiveCheckpoint("deferred");
       return;
     }
     if (streamDecision && !streamDecision.accepted) {
@@ -2747,10 +2814,12 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
     }
     });
     await reconcile(() => zulipQuestionZformStore.restore({ cfg, accountId: account.accountId, client, hostVersion: core.version }));
-    stopApprovalObserver = await startZulipApprovalObserver({
+    const approvalObserver = await startZulipApprovalObserver({
       cfg, accountId: account.accountId, zulipClient: client, abortSignal: opts.abortSignal,
       onError: (error) => runtime.error?.(`zulip: approval terminal observer failed: ${String(error)}`),
     });
+    stopApprovalObserver = approvalObserver;
+    approvalRestorationReady = await approvalObserver.restorationReady;
 
     await replayPendingDurableInboundMessages();
 
@@ -2760,6 +2829,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
       await Promise.all(Array.from(pendingReceiveCheckpoints));
       if (abortedMessagePreservationFailed) throw abortedMessagePreservationError;
       if (opts.abortSignal?.aborted) break;
+      if (!await saveCheckpoint()) continue;
       try {
         connection.polling = true;
         const response = await getZulipEventsWithRetry(client, {
@@ -2778,14 +2848,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
           const isBadQueue =
             response.code === "BAD_EVENT_QUEUE_ID" || msg.toLowerCase().includes("bad event queue");
           if (isBadQueue) {
-            runtime.log?.("zulip: queue expired, re-registering...");
-            const newQueue = await registerZulipQueue(client, {
-              eventTypes: ["message", "reaction"],
-              streams: registrationStreams,
-            });
-            queueId = newQueue.queueId;
-            lastEventId = newQueue.lastEventId;
-            runtime.log?.(`zulip event queue re-registered: ${queueId}`);
+            await replaceQueue();
             resetPollBackoff();
             continue;
           }
@@ -2807,9 +2870,20 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
 
         resetPollBackoff();
 
-        // On shutdown, journal the unprocessed message events in this batch so they replay on restart.
+        const ledger: { eventId: number | undefined; state: "unresolved" | "resolved" }[] = [];
+        let prefixIndex = 0;
+        let batchDeferred = false;
+        const advancePrefix = () => {
+          while (ledger[prefixIndex]?.state === "resolved") {
+            const item = ledger[prefixIndex++]!;
+            if (item.eventId !== undefined) lastEventId = item.eventId;
+            unsavedPrefixEvents++;
+          }
+        };
+
+        // Non-resumable hosts still preserve eligible messages through the shared broker.
         const persistStoppedBatch = async (fromIndex: number) => {
-          if (!durableInboundJournal) return;
+          if (!durableInboundJournal || continuityMode === "resumable") return;
           persistingStoppedBatch = true;
           for (const pendingEvent of events.slice(fromIndex)) {
             if (pendingEvent.type !== "message" || !pendingEvent.message) continue;
@@ -2819,34 +2893,45 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
             const messageId = String(pendingMessage.id ?? "");
             if (!messageId) continue;
             const eventId = Number(pendingEvent.id);
-            await durableInboundJournal.accept(
-              createZulipDurableInboundMessageId({ accountId: account.accountId, identity: durableInboundIdentity, messageId }),
-              { message: serializeZulipDurableInboundMessage(pendingMessage), receivedAt: Date.now() },
-              {
-                receivedAt: Date.now(),
-                ...(Number.isFinite(eventId) && eventId >= 0 ? { metadata: { queueEventId: eventId } } : {}),
-              },
-            );
+            let full = false;
+            await handleMessage(pendingMessage, { preserveOnly: true, skipRecentDedupe: true, acceptInbound: async () => {
+              const result = await durableInboundJournal.accept(
+                createZulipDurableInboundMessageId({ accountId: account.accountId, identity: durableInboundIdentity, messageId }),
+                { message: serializeZulipDurableInboundMessage(pendingMessage), receivedAt: Date.now() },
+                {
+                  receivedAt: Date.now(),
+                  ...(Number.isFinite(eventId) && eventId >= 0 ? { metadata: { queueEventId: eventId } } : {}),
+                },
+              );
+              full = result.kind === "full";
+              return full ? "deferred" : "duplicate";
+            } });
+            if (full) break;
           }
           persistingStoppedBatch = false;
         };
 
         // Wait before advancing the event cursor so a full account backpressures polling.
         for (const [eventIndex, event] of events.entries()) {
+          if (batchDeferred) break;
+          if (continuityMode === "resumable" && unsavedPrefixEvents + ledger.length - prefixIndex >= 200) {
+            await Promise.all(Array.from(pendingReceiveCheckpoints));
+            if (!await saveCheckpoint()) break;
+          }
+          const eventId = Number(event.id);
+          const item = { eventId: Number.isSafeInteger(eventId) && eventId >= 0 ? eventId : undefined, state: "unresolved" as "unresolved" | "resolved" };
+          ledger.push(item);
+          let receiveLaunched = false;
           let releaseSlot = event.type === "message" && event.message
             ? await acquireMessageSlot()
             : undefined;
           try {
+            if (batchDeferred) break;
             if (opts.abortSignal?.aborted) {
               await persistStoppedBatch(eventIndex);
               break;
             }
-            const nextEventId = Number((event as { id?: unknown })?.id);
-            const validEventId =
-              !Number.isNaN(nextEventId) && nextEventId >= 0 ? nextEventId : undefined;
-            if (validEventId !== undefined) {
-              lastEventId = validEventId;
-            }
+            const validEventId = item.eventId;
 
             let inboundEventMessage = event.type === "message" ? event.message : undefined;
             if (event.type === "reaction") {
@@ -2897,7 +2982,8 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
               if (streamResolution.ok) {
                 const streamDecision = streamResolution.decision;
                 if (streamDecision === RETRYABLE_STREAM_POLICY) {
-                  continue;
+                  batchDeferred = true;
+                  break;
                 }
                 if (streamDecision && !streamDecision.accepted) {
                   logRejectedStreamDecision(
@@ -2909,13 +2995,24 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
               }
               const releaseMessageSlot = releaseSlot!;
               releaseSlot = undefined;
-              let receiveCheckpoint!: () => void;
-              const checkpoint = new Promise<void>((resolve) => { receiveCheckpoint = resolve; });
+              let checkpointDone = false;
+              let receiveCheckpoint!: (result?: InboundAdmission) => void;
+              const checkpoint = new Promise<void>((resolve) => { receiveCheckpoint = () => resolve(); });
+              const settleCheckpoint = receiveCheckpoint;
+              receiveCheckpoint = (result?: InboundAdmission) => {
+                if (checkpointDone) return;
+                checkpointDone = true;
+                if (result === "deferred") batchDeferred = true;
+                else { item.state = "resolved"; advancePrefix(); }
+                settleCheckpoint();
+              };
+              receiveLaunched = true;
               pendingReceiveCheckpoints.add(checkpoint);
               void checkpoint.then(() => pendingReceiveCheckpoints.delete(checkpoint));
               if (!durableInboundJournal) receiveCheckpoint();
               const messageTask = processMessage(inboundMessage, validEventId, streamResolution, receiveCheckpoint, releaseMessageSlot).catch(
                 (err) => {
+                  receiveCheckpoint("deferred");
                   if (err instanceof ZulipAbortPreservationError || opts.abortSignal?.aborted) {
                     abortedMessagePreservationFailed = true;
                     abortedMessagePreservationError ??= err;
@@ -2932,10 +3029,18 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
               });
               // Small delay between starting each eligible message for natural pacing
               await delay(200, opts.abortSignal);
+              if (batchDeferred) break;
             }
           } finally {
+            if (!receiveLaunched && !batchDeferred && !opts.abortSignal?.aborted) { item.state = "resolved"; advancePrefix(); }
             releaseSlot?.();
           }
+        }
+        await Promise.all(Array.from(pendingReceiveCheckpoints));
+        if (batchDeferred && !opts.abortSignal?.aborted) {
+          await saveCheckpoint();
+          if (durableInboundJournal) await durableInboundJournal.waitForCapacityChange(opts.abortSignal);
+          else await delay(1000, opts.abortSignal);
         }
       } catch (err) {
         connection.polling = false;
@@ -2944,15 +3049,8 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
           break;
         }
         const errStr = String(err);
-        if (errStr.toLowerCase().includes("bad event queue")) {
-          runtime.log?.("zulip: bad event queue error thrown; re-registering...");
-          const newQueue = await registerZulipQueue(client, {
-            eventTypes: ["message", "reaction"],
-            streams: registrationStreams,
-          });
-          queueId = newQueue.queueId;
-          lastEventId = newQueue.lastEventId;
-          runtime.log?.(`zulip event queue re-registered: ${queueId}`);
+        if ((err as { code?: string })?.code === "BAD_EVENT_QUEUE_ID" || /bad[ _]event[ _]queue/i.test(errStr)) {
+          await replaceQueue();
           resetPollBackoff();
           continue;
         }
@@ -2983,7 +3081,15 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
     await Promise.allSettled(Array.from(activeMessageTasks));
     await cleanupActiveReactionLifecycles();
     activeMonitorReactionCleanups.delete(cleanupActiveReactionLifecycles);
-    if (abortedMessagePreservationFailed || persistingStoppedBatch) {
+    if (continuityMode === "resumable") {
+      try {
+        await checkpointStore!.save({ ...checkpointIdentity, queueId, lastEventId }, savedCheckpoint?.queueId);
+        runtime.log?.(`zulip: retaining resumable queue ${queueId} at ${lastEventId}`);
+      } catch (error) {
+        runtime.error?.(`zulip: retaining queue ${queueId}; shutdown checkpoint failed, previous saved prefix remains: ${String(error)}`);
+        if (!abortedMessagePreservationFailed) throw error;
+      }
+    } else if (abortedMessagePreservationFailed || persistingStoppedBatch) {
       runtime.error?.(`zulip: retaining unacknowledged queue ${queueId} after failed durable shutdown preservation`);
     } else {
       await deleteZulipQueue(client, queueId);

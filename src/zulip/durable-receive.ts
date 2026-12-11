@@ -103,16 +103,44 @@ export function createZulipDurableInboundReceiveJournal(
     defaultTtlMs: ZULIP_DURABLE_INBOUND_COMPLETED_TTL_MS,
   });
   if (!legacyPendingStore || !legacyCompletedStore) throw new Error("durable plugin state is not available");
+  const queue = runtime.state.openChannelIngressQueue<ZulipDurableInboundPayload, ZulipDurableInboundMetadata, ZulipDurableInboundCompletedMetadata>({ accountId });
+  const rawReadsAvailable = typeof queue?.listPending === "function" && typeof queue?.listClaims === "function";
+  if (!rawReadsAvailable) throw new Error("durable ingress requires raw non-pruning pending and claim reads");
+  let tail = Promise.resolve();
+  const exclusive = async <T>(operation: () => Promise<T>): Promise<T> => {
+    const previous = tail;
+    let unlock!: () => void;
+    tail = new Promise<void>(resolve => { unlock = resolve; });
+    await previous;
+    try { return await operation(); } finally { unlock(); }
+  };
+  const listeners = new Set<() => void>();
+  const changed = () => { for (const listener of listeners) listener(); };
+  const reservations = new Set<string>();
+  let wasFull = false;
+  const occupancy = async () => {
+    const [pending, claims, legacy] = await Promise.all([
+      queue.listPending({ limit: "all" }), queue.listClaims(), legacyPendingStore.entries(),
+    ]);
+    const ids = new Set([...pending, ...claims].map(row => row.id));
+    for (const row of legacy) ids.add(row.key);
+    for (const id of reservations) ids.add(id);
+    const full = ids.size >= ZULIP_DURABLE_INBOUND_PENDING_MAX_ENTRIES;
+    if (full && !wasFull) log?.(`zulip: durable ingress full (${ids.size}/250); retaining unacknowledged queue suffix`);
+    wasFull = full;
+    return { ids, pending };
+  };
   const queueJournal = createDurableInboundReceiveJournalFromQueue<
     ZulipDurableInboundPayload,
     ZulipDurableInboundMetadata,
     ZulipDurableInboundCompletedMetadata
   >({
-    queue: runtime.state.openChannelIngressQueue<
-      ZulipDurableInboundPayload,
-      ZulipDurableInboundMetadata,
-      ZulipDurableInboundCompletedMetadata
-    >({ accountId }),
+    queue: {
+      ...queue,
+      // An already-overfull store must drain, not lose acknowledged rows to count pruning.
+      prune: async options => queue.prune({ ...options,
+        pendingMaxEntries: Math.max(250, (await queue.listPending({ limit: "all" })).length) }),
+    },
     retention: {
       pendingTtlMs: ZULIP_DURABLE_INBOUND_PENDING_TTL_MS,
       completedTtlMs: ZULIP_DURABLE_INBOUND_COMPLETED_TTL_MS,
@@ -155,7 +183,7 @@ export function createZulipDurableInboundReceiveJournal(
     }
   };
 
-  return {
+  const journal = {
     accept: async (
       id: string,
       payload: ZulipDurableInboundPayload,
@@ -210,7 +238,7 @@ export function createZulipDurableInboundReceiveJournal(
           legacyPending.push(entry.value);
         }
       }
-      const queuePending = await queueJournal.pending();
+      const queuePending = (await occupancy()).pending;
       const records = new Map<string, LegacyPendingRecord>();
       for (const record of legacyPending) {
         records.set(record.id, record);
@@ -309,5 +337,33 @@ export function createZulipDurableInboundReceiveJournal(
       ]);
       return legacyDeleted || queueDeleted;
     },
+  };
+  return {
+    rawReadsAvailable,
+    waitForCapacityChange: (signal?: AbortSignal, timeoutMs = 30000) => new Promise<void>(resolve => {
+      const done = () => { clearTimeout(timer); listeners.delete(done); signal?.removeEventListener("abort", done); resolve(); };
+      const timer = setTimeout(done, timeoutMs);
+      listeners.add(done);
+      signal?.addEventListener("abort", done, { once: true });
+      if (signal?.aborted) done();
+    }),
+    accept: (id: string, payload: ZulipDurableInboundPayload,
+      options?: { metadata?: ZulipDurableInboundMetadata; receivedAt?: number },
+      beforeAccept?: () => Promise<boolean>) => exclusive(async () => {
+      const key = normalizeId(id);
+      const { ids } = await occupancy();
+      if (!ids.has(key) && ids.size >= 250) return { kind: "full" as const };
+      reservations.add(key);
+      try {
+        if (beforeAccept && !await beforeAccept()) return { kind: "completed" as const, duplicate: true as const };
+        return await journal.accept(key, payload, options);
+      } finally { reservations.delete(key); }
+    }),
+    pending: () => exclusive(journal.pending),
+    complete: (id: string, options?: { metadata?: ZulipDurableInboundCompletedMetadata; completedAt?: number }) =>
+      exclusive(async () => { try { return await journal.complete(id, options); } finally { changed(); } }),
+    release: (id: string, options?: { lastError?: string; releasedAt?: number }) =>
+      exclusive(async () => { try { return await journal.release(id, options); } finally { changed(); } }),
+    deletePending: (id: string) => exclusive(async () => { try { return await journal.deletePending(id); } finally { changed(); } }),
   };
 }

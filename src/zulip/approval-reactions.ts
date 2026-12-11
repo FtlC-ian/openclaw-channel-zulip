@@ -82,24 +82,32 @@ export function stripLeadingZulipApprovalBotMention(text: string, bot: { userId?
   return trimmed.slice(match[0].length);
 }
 
-export async function startZulipApprovalObserver(params: { cfg: OpenClawConfig; accountId: string; zulipClient?: ZulipClient; abortSignal?: AbortSignal; onError: (error: unknown) => void }): Promise<() => void> {
-  if (!resolveZulipApprovers(params.cfg, params.accountId).length || params.abortSignal?.aborted) return () => {};
+export async function startZulipApprovalObserver(params: { cfg: OpenClawConfig; accountId: string; zulipClient?: ZulipClient; abortSignal?: AbortSignal; onError: (error: unknown) => void }): Promise<(() => void) & { restorationReady: Promise<boolean> }> {
+  if (!resolveZulipApprovers(params.cfg, params.accountId).length || params.abortSignal?.aborted) return Object.assign(() => {}, { restorationReady: Promise.resolve(false) });
   const { createOperatorApprovalsGatewayClient, startGatewayClientWhenEventLoopReady } = await import("openclaw/plugin-sdk/gateway-runtime");
+  let settle!: (ready: boolean) => void;
+  const restorationReady = new Promise<boolean>(resolve => { settle = resolve; });
+  const timer = setTimeout(() => settle(false), 10_000);
+  const cancel = () => settle(false);
+  params.abortSignal?.addEventListener("abort", cancel, { once: true });
+  void restorationReady.then(() => { clearTimeout(timer); params.abortSignal?.removeEventListener("abort", cancel); });
   const client = await createOperatorApprovalsGatewayClient({
     config: params.cfg, clientDisplayName: "Zulip approval terminal observer",
     onEvent: (event) => { void zulipApprovalReactions.observeTerminal(params.accountId, event).catch(params.onError); },
-    onConnectError: params.onError,
+    onConnectError: (error) => { settle(false); params.onError(error); },
     onHelloOk: () => {
-      if (params.zulipClient) void zulipApprovalReactions.restore({ ...params, client: params.zulipClient, request: (method) => client.request(method, {}) }).catch(params.onError);
+      if (params.zulipClient) void zulipApprovalReactions.restore({ ...params, client: params.zulipClient, request: (method) => client.request(method, {}) })
+        .then(() => settle(true), error => { settle(false); params.onError(error); });
+      else settle(true);
     },
-  });
-  const stop = () => { client.stop(); params.abortSignal?.removeEventListener("abort", stop); };
+  }).catch(error => { settle(false); throw error; });
+  const stop = () => { settle(false); client.stop(); params.abortSignal?.removeEventListener("abort", stop); };
   params.abortSignal?.addEventListener("abort", stop, { once: true });
   try {
     if (params.abortSignal?.aborted) stop();
     else await startGatewayClientWhenEventLoopReady(client, { signal: params.abortSignal });
   } catch (error) { stop(); throw error; }
-  return stop;
+  return Object.assign(stop, { restorationReady });
 }
 
 export function resolveZulipApprovalReactionControls(
@@ -209,14 +217,46 @@ export class ZulipApprovalReactions {
     if (params.abortSignal?.aborted || !user.email || user.is_bot || user.is_active === false) return;
     await this.decide({ ...params, cfg: params.getConfig?.() ?? params.cfg, binding, senderId: user.email, senderName: user.full_name ?? undefined, decision });
   }
+  private matchCommand(params: { accountId: string; text: string; botUserId?: string; botEmail?: string }) {
+    const match = stripLeadingZulipApprovalBotMention(params.text, { userId: params.botUserId, email: params.botEmail }).match(/^\/approve\s+(\S+)\s+(allow-once|allow-always|deny)$/u);
+    if (!match) return;
+    const binding = [...this.bindings.values()].find(value => value.accountId === params.accountId && value.approvalId === match[1] && value.expiresAtMs > Date.now());
+    return binding ? { binding, decision: match[2] as ApprovalDecision } : undefined;
+  }
+  recognizesCommand(params: { accountId: string; text: string; botUserId?: string; botEmail?: string }): boolean {
+    return Boolean(this.matchCommand(params));
+  }
+  async replayUnboundCommand(params: { cfg: OpenClawConfig; getConfig?: () => OpenClawConfig; accountId: string; senderId: string; text: string; abortSignal?: AbortSignal; log: (message: string) => void }): Promise<void> {
+    const match = params.text.match(/^\/approve\s+(\S+)\s+(allow-once|allow-always|deny)$/u);
+    if (!match) return;
+    // Like core commands-approve, try the authorized owner kinds by full ID.
+    // A missing local prompt is not evidence that the Gateway approval is gone.
+    for (const approvalKind of ["exec", "plugin"] as const) {
+      if (params.abortSignal?.aborted) throw new Error("Approval replay aborted");
+      const status = await settleApprovalReaction({
+        request: { cfg: params.cfg, channel: "zulip", accountId: params.accountId, senderId: params.senderId, approvalId: match[1], approvalKind, decision: match[2] as ApprovalDecision },
+        approvers: resolveZulipApprovers(params.cfg, params.accountId),
+        authorizeActorAction: zulipApprovalAuth.authorizeActorAction,
+        loadResolver: async () => {
+          const resolve = await loadResolver();
+          return async request => {
+            const cfg = params.getConfig?.() ?? params.cfg;
+            const account = resolveZulipAccount({ cfg, accountId: params.accountId });
+            if (params.abortSignal?.aborted || !listZulipAccountIds(cfg).includes(params.accountId) || !account.enabled || !isZulipAccountConfigured(account) || !zulipApprovalAuth.authorizeActorAction({ ...request, cfg, action: "approve" }).authorized) throw new Error("Approval replay authorization changed before settlement");
+            return resolve({ ...request, cfg });
+          };
+        }, clearTarget: () => {}, onResolved: () => {},
+      });
+      if (status === "resolved") return;
+    }
+    params.log(`zulip: replayed approval control ${match[1]} has no pending authorized approval; recognized no-op`);
+  }
   async command(params: { abortSignal?: AbortSignal; getConfig?: () => OpenClawConfig; cfg: OpenClawConfig; accountId: string; senderId: string; senderName?: string; text: string; botUserId?: string; botEmail?: string }): Promise<boolean> {
     this.prune();
-    const match = stripLeadingZulipApprovalBotMention(params.text, { userId: params.botUserId, email: params.botEmail }).match(/^\/approve\s+(\S+)\s+(allow-once|allow-always|deny)$/u);
+    const match = this.matchCommand(params);
     if (!match) return false;
-    const binding = [...this.bindings.values()].find((value) => value.accountId === params.accountId && value.approvalId === match[1]);
-    if (!binding) return false;
     if (params.abortSignal?.aborted) return true;
-    await this.decide({ ...params, cfg: params.getConfig?.() ?? params.cfg, binding, decision: match[2] as ApprovalDecision });
+    await this.decide({ ...params, cfg: params.getConfig?.() ?? params.cfg, ...match });
     return true;
   }
   async observeTerminal(accountId: string, event: { event: string; payload?: unknown }): Promise<void> {

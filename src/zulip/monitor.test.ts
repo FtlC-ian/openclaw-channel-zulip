@@ -2,6 +2,7 @@ import { readdir, readFile, mkdtemp, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { performance } from "node:perf_hooks";
 import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildChannelInboundEventContext } from "openclaw/plugin-sdk/channel-inbound";
@@ -625,11 +626,13 @@ async function realIngressFixture() {
   return { root, raw, journal, id, message, seed, observations, admissions, dispose: () => rm(root, { recursive: true, force: true }) };
 }
 
-async function pumpUntil(predicate: () => boolean | Promise<boolean>, limit = 1200) {
-  for (let attempt = 0; attempt < limit; attempt++) {
+async function pumpUntil(predicate: () => boolean | Promise<boolean>, timeoutMs = 10000) {
+  // Fake elapsed time does not bound the real SDK's asynchronous storage work.
+  const deadline = performance.now() + timeoutMs;
+  do {
     if (await predicate()) return;
     await vi.advanceTimersByTimeAsync(250);
-  }
+  } while (performance.now() < deadline);
   throw new Error("synthetic monitor did not reach the expected boundary");
 }
 
@@ -5799,28 +5802,44 @@ describe("reaction continuation ingress", () => {
     };
 
     it.each(["failure", "timeout", "abort"])("retains replayed approval controls when observer restoration ends in %s", async mode => {
-      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       const fixture = await prepareApprovalReplay();
-      const { zulipApprovalReactions } = await import("./approval-reactions.js");
+      const approvals = await import("./approval-reactions.js");
+      const { zulipApprovalReactions } = approvals;
       const controller = new AbortController();
       const restore = vi.spyOn(zulipApprovalReactions, "restore");
       if (mode === "failure") restore.mockRejectedValueOnce(new Error("approval list unavailable"));
       else approvalObserverMocks.create.mockImplementationOnce(async () => ({ stop: approvalObserverMocks.stop }));
+      const startObserver = approvals.startZulipApprovalObserver;
+      let observerStarted!: (observer: Awaited<ReturnType<typeof startObserver>>) => void;
+      const started = new Promise<Awaited<ReturnType<typeof startObserver>>>(resolve => { observerStarted = resolve; });
+      const start = vi.spyOn(approvals, "startZulipApprovalObserver").mockImplementation(async params => {
+        if (mode === "timeout") vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        const observer = await startObserver(params);
+        observerStarted(observer);
+        return observer;
+      });
       const runtime = { log: vi.fn(), error: vi.fn(), exit: vi.fn() };
-      let done = false;
-      const running = runMonitorOnce(controller, runtime).finally(() => { done = true; });
+      const running = runMonitorOnce(controller, runtime);
       try {
-        if (mode === "abort") {
-          await pumpUntil(() => approvalObserverMocks.start.mock.calls.length > 0);
-          controller.abort();
+        const observer = await started;
+        if (mode === "timeout") {
+          let settled = false;
+          void observer.restorationReady.then(() => { settled = true; });
+          await vi.advanceTimersByTimeAsync(9999);
+          expect(settled).toBe(false);
+          vi.advanceTimersByTime(1);
+          vi.useRealTimers();
         }
-        await pumpUntil(() => done);
+        if (mode === "abort") controller.abort();
+        expect(await observer.restorationReady).toBe(false);
+        // Replay and shutdown use real SDK storage; only the observer deadline needs a fake clock.
+        vi.useRealTimers();
         await running;
         expect(await fixture.raw.listPending({ limit: "all" })).toHaveLength(1);
         expect(approvalGatewayMocks.resolve).not.toHaveBeenCalled();
         expect(state.core.channel.inbound.dispatch).not.toHaveBeenCalled();
         if (mode !== "abort") expect(runtime.error).toHaveBeenCalledWith(expect.stringContaining("Approval restoration unavailable"));
-      } finally { controller.abort(); await running; restore.mockRestore(); await fixture.dispose(); }
+      } finally { vi.useRealTimers(); controller.abort(); await running; start.mockRestore(); restore.mockRestore(); await fixture.dispose(); }
     });
 
     it.each(["exec", "plugin", "gone", "transport failure"])("routes an unbound replayed approval to typed resolution: %s", async outcome => {
@@ -5966,7 +5985,6 @@ describe("reaction continuation ingress", () => {
 
     it("throws abort preservation at Full without acknowledging or journaling the stopped event", async () => {
       vi.stubEnv("OPENCLAW_ALLOW_MULTI_GATEWAY", "");
-      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       state.autoAbort = false;
       const fixture = await realIngressFixture();
       await fixture.seed(250);
@@ -5984,10 +6002,8 @@ describe("reaction continuation ingress", () => {
         return { result: "success", events: [{ id: 7, type: "message", message: fixture.message(98900000) }] };
       });
       const runtime = { log: vi.fn(), error: vi.fn(), exit: vi.fn() };
-      let done = false;
-      const settled = runMonitorOnce(controller, runtime).catch(error => error).finally(() => { done = true; });
+      const settled = runMonitorOnce(controller, runtime).catch(error => error);
       try {
-        await pumpUntil(() => done);
         expect((await settled).message).toContain("Zulip aborted receive preservation failed");
         expect((await settled).message).toContain("ingress full");
         expect(getZulipEventsWithRetryMock).toHaveBeenCalledTimes(1);
@@ -6163,7 +6179,6 @@ describe("reaction continuation ingress", () => {
 
     it("retains the previous safe checkpoint and the primary receive error when shutdown checkpoint saving also fails", async () => {
       vi.stubEnv("OPENCLAW_ALLOW_MULTI_GATEWAY", "");
-      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       state.autoAbort = false;
       const fixture = await realIngressFixture();
       const controller = new AbortController();
@@ -6180,10 +6195,8 @@ describe("reaction continuation ingress", () => {
       });
       const runtime = { log: vi.fn(), error: vi.fn(), exit: vi.fn() };
       getZulipEventsWithRetryMock.mockImplementationOnce(async () => ({ result: "success", events: [{ id: 1, type: "message", message: fixture.message(98800000) }] }));
-      let done = false;
-      const settled = runMonitorOnce(controller, runtime).catch(error => error).finally(() => { done = true; });
+      const settled = runMonitorOnce(controller, runtime).catch(error => error);
       try {
-        await pumpUntil(() => done);
         expect((await settled).message).toContain("Zulip aborted receive preservation failed");
         expect((await settled).message).toContain("receive write refused");
         expect(runtime.error).toHaveBeenCalledWith(expect.stringContaining("shutdown checkpoint failed, previous saved prefix remains"));

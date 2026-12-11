@@ -27,6 +27,20 @@ const loadPackagedChannelSchema = (): JsonSchema => {
 };
 
 describe("Zulip lifecycle reaction config", () => {
+  it("validates the per-account queue timeout and exposes the same packaged schema", () => {
+    const parse = zulipChannelConfigSchema.runtime.safeParse;
+    for (const idleTimeoutSeconds of [1, 43200, 604800]) {
+      expect(parse({ eventQueue: { idleTimeoutSeconds }, accounts: { work: { eventQueue: { idleTimeoutSeconds } } } }).success).toBe(true);
+    }
+    for (const idleTimeoutSeconds of [0, -1, 1.5, 604801, "mobile"]) {
+      expect(parse({ eventQueue: { idleTimeoutSeconds } }).success).toBe(false);
+      expect(parse({ accounts: { work: { eventQueue: { idleTimeoutSeconds } } } }).success).toBe(false);
+    }
+    const runtime = (zulipChannelConfigSchema.schema as JsonSchema).properties?.eventQueue;
+    const manifest = loadPackagedChannelSchema();
+    expect(manifest.properties?.eventQueue).toEqual(runtime);
+    expect(manifest.$defs?.zulipAccount.properties?.eventQueue).toEqual(runtime);
+  });
   it("validates topic-history bounds at account and stream configuration boundaries", () => {
     const parse = zulipChannelConfigSchema.runtime.safeParse;
     const topicHistory = { mode: "always", maxMessages: 20, maxChars: 6000, maxAgeHours: 72, timeoutMs: 2000 };

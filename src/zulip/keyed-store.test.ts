@@ -5,6 +5,7 @@ import { DurableBindings, startDurableBindings, type DurableRecord } from "./dur
 import { createZulipDurableInboundReceiveJournal } from "./durable-receive.js";
 
 const mocks = vi.hoisted(() => ({ sdk: {} as Record<string, unknown>, runtime: {} as any,
+  raw: { listPending: vi.fn(async () => []), listClaims: vi.fn(async () => []) },
   queue: { release: vi.fn(), complete: vi.fn(), pending: vi.fn(), accept: vi.fn(), deletePending: vi.fn() } }));
 vi.mock("openclaw/plugin-sdk/plugin-state-store-runtime", () => mocks.sdk);
 vi.mock("../runtime.js", () => ({ getZulipRuntime: () => mocks.runtime }));
@@ -147,7 +148,7 @@ describe.each([false, true])("runtime stores V2=%s", v2 => {
     const pending = fakeStore<any>(v2);
     const completed = fakeStore<any>(v2);
     const open = vi.fn((options: { namespace: string }) => options.namespace.includes(".pending.") ? pending.store : completed.store);
-    mocks.runtime = { state: { [v2 ? "openKeyedStoreV2" : "openKeyedStore"]: open, openChannelIngressQueue: vi.fn() } };
+    mocks.runtime = { state: { [v2 ? "openKeyedStoreV2" : "openKeyedStore"]: open, openChannelIngressQueue: vi.fn(() => mocks.raw) } };
     pending.rows.set("m", { id: "m", attempts: 1, receivedAt: 1, updatedAt: 1, payload: { message: {}, receivedAt: 1 } });
     const journal = createZulipDurableInboundReceiveJournal("default", { realmUrl: "https://zulip.example", botUserId: 999 });
     if (v2) {
@@ -214,7 +215,7 @@ it("retains the register fallback for old ingress stores without update", async 
   const { store, rows } = fakeStore<any>(false);
   rows.set("m", { id: "m", attempts: 2 });
   const { update: _update, ...oldStore } = store;
-  mocks.runtime = { state: { openKeyedStore: () => oldStore, openChannelIngressQueue: vi.fn() } };
+  mocks.runtime = { state: { openKeyedStore: () => oldStore, openChannelIngressQueue: vi.fn(() => mocks.raw) } };
   const journal = createZulipDurableInboundReceiveJournal("default", { realmUrl: "https://zulip.example", botUserId: 999 });
   expect(await journal.release("m", { releasedAt: 3 })).toBe(true);
   expect(rows.get("m")).toMatchObject({ attempts: 3, updatedAt: 3 });

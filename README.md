@@ -660,8 +660,9 @@ if state is unavailable, full, or cannot be written. At the host's per-value siz
 limit, new triggers stop rather than evicting old identities. Do not clear this
 state unless deliberately resetting repeat protection.
 
-Admission is recorded before enqueueing: a crash or write failure between those
-operations can lose a tap, but never makes the same tap eligible again. Already
+Capacity is reserved before the trigger ledger is claimed. A failed journal write
+releases that claim for retry; a process crash between claim and enqueue can still
+lose a tap. Already
 queued work retains normal durable ingress retry behavior. This is an at-most-once
 **trigger admission**, not an exactly-once guarantee for agent/tool execution.
 
@@ -749,7 +750,25 @@ widget deletion and record cleanup remain retryable without duplicate notices.
 
 Most channel plugin implementations process incoming messages one at a time — each message waits for the previous one to finish before starting. Under load (e.g. a burst of messages after reconnect) this creates noticeable latency for later messages.
 
-This plugin processes events **concurrently**: up to four messages per account are prepared at the same time (policy checks, attachment downloads, durable receipt), with a 200 ms stagger between starts for natural pacing. Each slot is released before the agent turn begins, so long or approval-blocked turns never stop the bot from reading Zulip, and OpenClaw itself queues the agent turns. When all four slots are busy, polling waits instead of piling up unbounded work.
+This plugin processes events **concurrently**: up to four messages per account are prepared at the same time (policy checks, attachment downloads, durable receipt), with a 200 ms stagger between starts for natural pacing. Each slot is released before the agent turn begins, and OpenClaw itself queues the agent turns. Polling pauses when all four preparation slots are busy or when the durable journal reaches 250 unresolved entries; long or failed turns can therefore eventually pause new admissions.
+
+### Queue continuity (Phase A of #148)
+
+On supported hosts, a monitor resumes its saved, still-valid queue for the same
+realm, authenticated bot and registration parameters. It requests 12 hours of idle
+retention by default; configure `eventQueue: { idleTimeoutSeconds: 43200 }` at the
+channel or account level (range 1–604800). The server controls the effective lifetime.
+Graceful stop retains the queue and its durably saved safe event prefix. Full
+ingress storage pauses admissions without evicting pending work or acknowledging
+the unadmitted suffix. Permanently failed pending work can stall this indefinitely.
+
+Resume requires atomic durable checkpoint state, non-pruning ingress reads, and
+the host's single-writer state-directory lock. `OPENCLAW_ALLOW_MULTI_GATEWAY=1`
+disables resume; unsupported hosts log `non-resumable` and register fresh queues.
+First start and expired queues do **not** query message history. Expiry logs
+`queue expired, gap unrecovered in Phase A`. Server queue limits, 30-day pending
+expiry and the existing send/completion crash window still apply; this is not an
+exactly-once-turn or indefinite-retention guarantee. See [lifecycle](docs/LIFECYCLE.md).
 
 ---
 

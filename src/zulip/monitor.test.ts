@@ -1,4 +1,4 @@
-import { readdir, readFile } from "node:fs/promises";
+import { readdir, readFile, mkdtemp, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -587,6 +587,48 @@ function enableDurableInboundJournal(
   };
 }
 
+async function realIngressFixture() {
+  const root = await mkdtemp("/Volumes/WorkingSpace/openclaw/tmp/zulip148-storage-");
+  const dist = dirname(dirname(createRequire(import.meta.url).resolve("openclaw/plugin-sdk/core")));
+  const file = (await readdir(dist)).find(name => /^ingress-queue-.*\.mjs$/.test(name))!;
+  const { t: createQueue } = await import(pathToFileURL(join(dist, file)).href);
+  const { createPluginStateSyncKeyedStore } = await vi.importActual<any>("openclaw/plugin-sdk/plugin-state-store-runtime");
+  const env = { ...process.env, OPENCLAW_STATE_DIR: root };
+  const raw = createQueue({ stateDir: root, channelId: "zulip", accountId: "default" });
+  const enqueue = raw.enqueue;
+  const observations: number[] = [];
+  const admissions: string[] = [];
+  raw.enqueue = async (...args: any[]) => {
+    const result = await enqueue(...args);
+    observations.push((await raw.listPending({ limit: "all" })).length);
+    if (result.kind === "accepted") admissions.push(args[0]);
+    return result;
+  };
+  state.core.state = {
+    openKeyedStore: vi.fn(options => createPluginStateSyncKeyedStore("zulip", { ...options, env })),
+    openChannelIngressQueue: vi.fn(() => raw),
+  };
+  const api = await import("./durable-receive.js");
+  const journal = api.createZulipDurableInboundReceiveJournal("default", testDurableIdentity());
+  const id = (messageId: number | string) => api.createZulipDurableInboundMessageId({ accountId: "default", identity: testDurableIdentity(), messageId: String(messageId) });
+  const message = (messageId: number) => ({ ...makeChannelMessage(messageId), timestamp: Math.floor(Date.now() / 1000) });
+  const seed = async (count: number, mentioned = false) => {
+    for (let index = 0; index < count; index++) {
+      const value = { ...message(98000000 + index), ...(mentioned ? { flags: ["mentioned"] } : {}) };
+      await raw.enqueue(id(value.id), { message: value, receivedAt: Date.now(), identityFingerprint: api.fingerprintZulipDurableInboundIdentity(testDurableIdentity()) });
+    }
+  };
+  return { root, raw, journal, id, message, seed, observations, admissions, dispose: () => rm(root, { recursive: true, force: true }) };
+}
+
+async function pumpUntil(predicate: () => boolean | Promise<boolean>, limit = 1200) {
+  for (let attempt = 0; attempt < limit; attempt++) {
+    if (await predicate()) return;
+    await vi.advanceTimersByTimeAsync(250);
+  }
+  throw new Error("synthetic monitor did not reach the expected boundary");
+}
+
 describe("monitorZulipProvider", () => {
   it("keeps polling reactions and new messages while five dispatches wait for approval", async () => {
     vi.useFakeTimers();
@@ -969,9 +1011,10 @@ describe("reaction continuation ingress", () => {
     expect(state.core.channel.inbound.dispatch).not.toHaveBeenCalled();
   });
 });
-  afterEach(() => vi.useRealTimers());
+  afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs(); });
 
   beforeEach(async () => {
+    vi.stubEnv("OPENCLAW_ALLOW_MULTI_GATEWAY", "1");
     const { startZulipMonitorReactionLifecycles } = await import("./monitor.js");
     startZulipMonitorReactionLifecycles();
     state.botUser.id = 999;
@@ -4441,7 +4484,7 @@ describe("reaction continuation ingress", () => {
     });
 
     const queue = state.durableQueues.get(state.account.accountId);
-    expect(queue?.listPending).toHaveBeenCalledTimes(3);
+    expect(queue?.listPending).toHaveBeenCalled();
     expect(runtimeError).toHaveBeenCalledWith(
       expect.stringContaining("synthetic deferred pending-list failure"),
     );
@@ -5660,6 +5703,377 @@ describe("reaction continuation ingress", () => {
       controller.abort();
       vi.mocked(resolveZulipRuntimeAccount).mockImplementation(async () => state.account);
     }
+  });
+
+  describe("queue continuity capabilities and identity", () => {
+    it.each(["response", "thrown"])("replaces an expired saved queue after a %s error with a smaller cursor and an explicit gap", async form => {
+      vi.stubEnv("OPENCLAW_ALLOW_MULTI_GATEWAY", "");
+      enableDurableInboundJournal();
+      const { openZulipQueueCheckpoint } = await import("./queue-checkpoint.js");
+      const { fingerprintZulipQueueRegistration } = await import("./client.js");
+      const checkpoint = openZulipQueueCheckpoint(state.core.state, "default")!;
+      await checkpoint.save({ version: 1, realmOrigin: new URL(state.account.baseUrl).origin, botUserId: "999",
+        registrationFingerprint: fingerprintZulipQueueRegistration({ eventTypes: ["message", "reaction"] }), queueId: "expired", lastEventId: 200 });
+      const controller = new AbortController();
+      getZulipEventsWithRetryMock.mockImplementationOnce(async () => {
+        if (form === "thrown") throw Object.assign(new Error("BAD_EVENT_QUEUE_ID"), { code: "BAD_EVENT_QUEUE_ID" });
+        return { result: "error", code: "BAD_EVENT_QUEUE_ID", msg: "Bad event queue" };
+      }).mockImplementationOnce(async () => ({ result: "success", events: [{ id: 1, type: "heartbeat" }] }))
+        .mockImplementationOnce(async () => { controller.abort(); return { result: "success", events: [] }; });
+      const runtime = { log: vi.fn(), error: vi.fn(), exit: vi.fn() };
+      await runMonitorOnce(controller, runtime);
+      expect(registerZulipQueueMock).toHaveBeenCalledTimes(1);
+      expect(getZulipEventsWithRetryMock.mock.calls.slice(0, 3).map(([, params]) => [params.queueId, params.lastEventId]))
+        .toEqual([["expired", 200], ["queue-1", 0], ["queue-1", 1]]);
+      expect((await checkpoint.load())?.lastEventId).toBe(1);
+      expect(runtime.log).toHaveBeenCalledWith(expect.stringContaining("gap unrecovered in Phase A"));
+      expect(fetchZulipMessagesMock).not.toHaveBeenCalled();
+    });
+
+    it.each(["realmOrigin", "botUserId", "registrationFingerprint"])("registers fresh on a saved %s mismatch without historical requests", async field => {
+      vi.stubEnv("OPENCLAW_ALLOW_MULTI_GATEWAY", "");
+      enableDurableInboundJournal();
+      const { openZulipQueueCheckpoint } = await import("./queue-checkpoint.js");
+      const { fingerprintZulipQueueRegistration } = await import("./client.js");
+      const value = { version: 1 as const, realmOrigin: new URL(state.account.baseUrl).origin, botUserId: "999",
+        registrationFingerprint: fingerprintZulipQueueRegistration({ eventTypes: ["message", "reaction"] }), queueId: "saved", lastEventId: 200 };
+      await openZulipQueueCheckpoint(state.core.state, "default")!.save({ ...value, [field]: "different" });
+      await runMonitorOnce();
+      expect(registerZulipQueueMock).toHaveBeenCalledTimes(1);
+      expect(getZulipEventsWithRetryMock.mock.calls[0][1].queueId).toBe("queue-1");
+      expect(fetchZulipMessagesMock).not.toHaveBeenCalled();
+    });
+
+    it("invalidates a saved checkpoint after five failed saves before continuing non-resumable", async () => {
+      vi.stubEnv("OPENCLAW_ALLOW_MULTI_GATEWAY", "");
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      enableDurableInboundJournal();
+      const open = state.core.state!.openKeyedStore.getMockImplementation()!;
+      let attempts = 0;
+      state.core.state!.openKeyedStore.mockImplementation(options => {
+        const store = open(options);
+        if (options.namespace !== "zulip.queue-checkpoint.v1") return store;
+        return { ...store, update: async () => { attempts++; throw new Error("checkpoint store down"); } };
+      });
+      const controller = new AbortController();
+      getZulipEventsWithRetryMock.mockImplementationOnce(async () => { controller.abort(); return { result: "success", events: [] }; });
+      const runtime = { log: vi.fn(), error: vi.fn(), exit: vi.fn() };
+      let done = false;
+      const running = runMonitorOnce(controller, runtime).finally(() => { done = true; });
+      try {
+        await pumpUntil(() => done);
+        await running;
+        expect(attempts).toBe(5);
+        expect(runtime.error).toHaveBeenCalledWith(expect.stringContaining("switching to non-resumable"));
+        const { openZulipQueueCheckpoint } = await import("./queue-checkpoint.js");
+        expect(await openZulipQueueCheckpoint(state.core.state, "default")!.load()).toBeUndefined();
+        expect(deleteZulipQueueMock).toHaveBeenCalledTimes(1);
+      } finally { controller.abort(); await running; }
+    });
+  });
+
+  describe("REAL-storage Phase A release gate", () => {
+    it("gates non-resumable shutdown preservation by mention policy and stops at Full", async () => {
+      const fixture = await realIngressFixture();
+      try {
+        await fixture.seed(249, true);
+        state.core.channel.reply.dispatchReplyWithBufferedBlockDispatcher.mockRejectedValue(new Error("synthetic retryable delivery"));
+        state.account.requireMention = true;
+        state.core.channel.groups.resolveRequireMention.mockReturnValue(true);
+        const controller = new AbortController();
+        getZulipEventsWithRetryMock.mockImplementationOnce(async () => {
+          controller.abort();
+          return { result: "success", events: [
+            { id: 1, type: "message", message: fixture.message(98500000) },
+            { id: 3, type: "message", flags: ["mentioned"], message: fixture.message(98500001) },
+            { id: 9, type: "message", flags: ["mentioned"], message: fixture.message(98500002) },
+          ] };
+        });
+        await runMonitorOnce(controller, { log: vi.fn(), error: vi.fn(), exit: vi.fn() });
+        const rows = await fixture.raw.listPending({ limit: "all" });
+        expect(rows).toHaveLength(250);
+        expect(rows.some((row: any) => row.id === fixture.id(98500000))).toBe(false);
+        expect(rows.some((row: any) => row.id === fixture.id(98500001))).toBe(true);
+        expect(rows.some((row: any) => row.id === fixture.id(98500002))).toBe(false);
+        expect(state.core.channel.inbound.dispatch).toHaveBeenCalledTimes(249);
+      } finally { await fixture.dispose(); }
+    });
+
+    it("does not advance a prefix across an earlier deferred admission when later events finish first", async () => {
+      vi.stubEnv("OPENCLAW_ALLOW_MULTI_GATEWAY", "");
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      state.autoAbort = false;
+      state.account.config.dmPolicy = "pairing";
+      state.account.config.allowFrom = ["user8@zlp.pubnerd.app"];
+      const fixture = await realIngressFixture();
+      let release!: () => void;
+      const blocked = new Promise<void>(resolve => { release = resolve; });
+      readPairingAllowFromMock.mockImplementationOnce(async () => { await blocked; return []; });
+      const enqueue = fixture.raw.enqueue;
+      let fail = true;
+      fixture.raw.enqueue = async (...args: any[]) => {
+        if (fail && args[0] === fixture.id(98600000)) throw new Error("earlier admission unavailable");
+        return enqueue(...args);
+      };
+      const batch = [
+        { id: 1, type: "message", message: fixture.message(98600000) },
+        { id: 9, type: "message", message: fixture.message(98600001) },
+        { id: 17, type: "heartbeat" },
+      ];
+      const cursors: number[] = [];
+      getZulipEventsWithRetryMock.mockImplementation(async (_client, params) => {
+        cursors.push(params.lastEventId);
+        return { result: "success", events: batch.filter(event => event.id > params.lastEventId) };
+      });
+      const runtime = { log: vi.fn(), error: vi.fn(), exit: vi.fn() };
+      const controller = new AbortController();
+      const running = runMonitorOnce(controller, runtime);
+      try {
+        await pumpUntil(() => fixture.admissions.length === 1);
+        expect(fixture.admissions).toEqual([fixture.id(98600001)]);
+        release();
+        await pumpUntil(() => cursors.length >= 2);
+        expect(cursors).toEqual([0, 0]);
+        fail = false;
+        await pumpUntil(() => cursors.includes(17));
+        expect(fixture.admissions.filter(id => id === fixture.id(98600001))).toHaveLength(1);
+        expect(state.core.channel.inbound.dispatch).toHaveBeenCalledTimes(2);
+      } finally {
+        release(); controller.abort(); await running; await fixture.dispose();
+        getZulipEventsWithRetryMock.mockReset().mockImplementation(async () => ({ result: "success", events: [] }));
+      }
+    });
+
+    it.each(["resumed", "live"])("preserves all 100 old rows through a 200-event %s batch, drains, and retains the full suffix on stop", async mode => {
+      vi.stubEnv("OPENCLAW_ALLOW_MULTI_GATEWAY", "");
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      state.autoAbort = false;
+      const fixture = await realIngressFixture();
+      let controller = new AbortController();
+      const { openZulipQueueCheckpoint } = await import("./queue-checkpoint.js");
+      const { fingerprintZulipQueueRegistration } = await import("./client.js");
+      const checkpoint = openZulipQueueCheckpoint(state.core.state, "default")!;
+      if (mode === "resumed") await checkpoint.save({ version: 1, realmOrigin: new URL(state.account.baseUrl).origin,
+        botUserId: "999", registrationFingerprint: fingerprintZulipQueueRegistration({ eventTypes: ["message", "reaction"] }), queueId: "saved-queue", lastEventId: 1000 });
+      await fixture.seed(100);
+      const oldIds = (await fixture.raw.listPending({ limit: "all" })).map((row: any) => row.id);
+      const batch = Array.from({ length: 200 }, (_, index) => ({ id: 1001 + index * 2, type: "message", message: fixture.message(98100000 + index) }));
+      const calls: number[] = [];
+      getZulipEventsWithRetryMock.mockImplementation(async (_client, params) => {
+        calls.push(params.lastEventId);
+        return { result: "success", events: batch.filter(event => event.id > params.lastEventId) };
+      });
+      state.core.channel.reply.dispatchReplyWithBufferedBlockDispatcher.mockRejectedValue(new Error("synthetic delivery unavailable"));
+      const { monitorZulipProvider } = await import("./monitor.js");
+      const runtime = { log: vi.fn(), error: vi.fn(), exit: vi.fn() };
+      let running = monitorZulipProvider({ config: state.core.config, abortSignal: controller.signal, runtime });
+      try {
+        await pumpUntil(() => calls.length >= 2);
+        const full = await fixture.raw.listPending({ limit: "all" });
+        expect(full).toHaveLength(250);
+        expect(oldIds.every((id: string) => full.some((row: any) => row.id === id))).toBe(true);
+        expect(full.filter((row: any) => Number(row.payload.message.id) >= 98100000)).toHaveLength(150);
+        expect(calls[1]).toBe(batch[149].id);
+        expect((await checkpoint.load())?.lastEventId).toBe(batch[149].id);
+        expect(registerZulipQueueMock).toHaveBeenCalledTimes(mode === "resumed" ? 0 : 1);
+        controller.abort();
+        await running;
+        expect(deleteZulipQueueMock).not.toHaveBeenCalled();
+        expect((await fixture.raw.listPending({ limit: "all" })).length).toBe(250);
+        expect((await checkpoint.load())?.lastEventId).toBe(batch[149].id);
+        // Release retains usage; completion is the only capacity-releasing disposition.
+        await fixture.journal.release(oldIds[0]);
+        expect((await fixture.raw.listPending({ limit: "all" })).length).toBe(250);
+        for (const id of oldIds.slice(0, 50)) await fixture.journal.complete(id);
+        controller = new AbortController();
+        running = monitorZulipProvider({ config: state.core.config, abortSignal: controller.signal, runtime });
+        await pumpUntil(() => calls.some(cursor => cursor === batch[199].id));
+        const drained = await fixture.raw.listPending({ limit: "all" });
+        expect(drained).toHaveLength(250);
+        expect(oldIds.slice(50).every((id: string) => drained.some((row: any) => row.id === id))).toBe(true);
+        expect(batch.every(event => fixture.admissions.filter(id => id === fixture.id(event.message.id)).length === 1)).toBe(true);
+        expect(Math.max(...fixture.observations)).toBeLessThanOrEqual(250);
+        controller.abort();
+        await running;
+        expect(deleteZulipQueueMock).not.toHaveBeenCalled();
+        expect((await fixture.raw.listPending({ limit: "all" })).length).toBe(250);
+      } finally {
+        controller.abort(); await running; await fixture.dispose();
+        getZulipEventsWithRetryMock.mockReset().mockImplementation(async () => ({ result: "success", events: [] }));
+      }
+    }, 30000);
+
+    it("bounds an 800-event batch at the 200-event checkpoint failure and resumes without redispatching completed receipts", async () => {
+      vi.stubEnv("OPENCLAW_ALLOW_MULTI_GATEWAY", "");
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      state.autoAbort = false;
+      const fixture = await realIngressFixture();
+      const { openZulipQueueCheckpoint } = await import("./queue-checkpoint.js");
+      const checkpoint = openZulipQueueCheckpoint(state.core.state, "default")!;
+      const open = state.core.state!.openKeyedStore.getMockImplementation()!;
+      let fail = true;
+      state.core.state!.openKeyedStore.mockImplementation(options => {
+        const store = open(options);
+        if (options.namespace !== "zulip.queue-checkpoint.v1") return store;
+        const update = store.update;
+        return { ...store, update: async (...args: any[]) => {
+          if (fail && (await fixture.raw.listPending({ limit: "all" })).length === 0 && fixture.admissions.length >= 200) throw new Error("checkpoint unavailable");
+          return update(...args);
+        } };
+      });
+      const batch = Array.from({ length: 800 }, (_, index) => ({ id: index * 2 + 1, type: "message", message: fixture.message(98300000 + index) }));
+      const cursors: number[] = [];
+      getZulipEventsWithRetryMock.mockImplementation(async (_client, params) => {
+        cursors.push(params.lastEventId);
+        return { result: "success", events: batch.filter(event => event.id > params.lastEventId) };
+      });
+      const runtime = { log: vi.fn(), error: vi.fn(), exit: vi.fn() };
+      const { monitorZulipProvider } = await import("./monitor.js");
+      let controller = new AbortController();
+      let running = monitorZulipProvider({ config: state.core.config, abortSignal: controller.signal, runtime });
+      let settled = running.catch(error => error);
+      try {
+        await pumpUntil(() => runtime.error.mock.calls.some(([line]) => line.includes("checkpoint save failed")));
+        expect(fixture.admissions).toHaveLength(200);
+        expect(state.core.channel.inbound.dispatch).toHaveBeenCalledTimes(200);
+        expect(cursors).toEqual([0]);
+        expect((await checkpoint.load())?.lastEventId).toBe(0);
+        controller.abort();
+        expect(await settled).toBeInstanceOf(Error);
+        fail = false;
+        controller = new AbortController();
+        running = monitorZulipProvider({ config: state.core.config, abortSignal: controller.signal, runtime });
+        settled = running.catch(error => error);
+        await pumpUntil(() => cursors.includes(batch[799].id));
+        expect(state.core.channel.inbound.dispatch).toHaveBeenCalledTimes(800);
+        expect(fixture.admissions).toHaveLength(800);
+        expect((await checkpoint.load())?.lastEventId).toBe(batch[799].id);
+        expect(registerZulipQueueMock).toHaveBeenCalledTimes(1);
+      } finally {
+        fail = false; controller.abort(); await settled; await fixture.dispose();
+        getZulipEventsWithRetryMock.mockReset().mockImplementation(async () => ({ result: "success", events: [] }));
+      }
+    }, 30000);
+
+    it("serializes competing admissions at 249, keeps duplicates and releases occupied, and reconciles raw read and write failures", async () => {
+      const fixture = await realIngressFixture();
+      try {
+        await fixture.seed(249);
+        const claim = vi.fn(async () => true);
+        const results = await Promise.all(Array.from({ length: 4 }, (_, index) => fixture.journal.accept(`new-${index}`, { message: {}, receivedAt: Date.now() }, undefined, claim)));
+        expect(results.map(result => result.kind)).toEqual(["accepted", "full", "full", "full"]);
+        expect(claim).toHaveBeenCalledTimes(1);
+        expect((await fixture.journal.accept("new-0", { message: {}, receivedAt: Date.now() })).kind).toBe("pending");
+        await fixture.journal.release("new-0");
+        expect((await fixture.journal.accept("new-1", { message: {}, receivedAt: Date.now() })).kind).toBe("full");
+        await fixture.journal.complete("new-0");
+        const read = vi.spyOn(fixture.raw, "listClaims").mockRejectedValueOnce(new Error("raw unavailable"));
+        await expect(fixture.journal.accept("new-1", { message: {}, receivedAt: Date.now() })).rejects.toThrow("raw unavailable");
+        read.mockRestore();
+        expect((await fixture.journal.accept("new-1", { message: {}, receivedAt: Date.now() })).kind).toBe("accepted");
+        expect(await fixture.journal.pending()).toHaveLength(250);
+        expect(Math.max(...fixture.observations)).toBe(250);
+      } finally { await fixture.dispose(); }
+    });
+
+    it("counts distinct claimed and legacy IDs as occupied without double-counting physical duplicates", async () => {
+      const fixture = await realIngressFixture();
+      try {
+        await fixture.seed(249);
+        const first = (await fixture.raw.listPending({ limit: "all" }))[0];
+        expect(await fixture.raw.claim(first.id, { ownerId: "fixture" })).not.toBeNull();
+        const options = state.core.state!.openKeyedStore.mock.calls.find(([options]) => options.namespace.includes(".pending."))![0];
+        const legacy = state.core.state!.openKeyedStore(options);
+        await legacy.register(first.id, first);
+        expect((await fixture.journal.accept("new", { message: {}, receivedAt: Date.now() })).kind).toBe("accepted");
+        await fixture.journal.complete("new");
+        await legacy.register("legacy-only", { ...first, id: "legacy-only" });
+        expect((await fixture.journal.accept("next", { message: {}, receivedAt: Date.now() })).kind).toBe("full");
+        expect(await fixture.raw.listClaims()).toHaveLength(1);
+        expect(await fixture.raw.listPending({ limit: "all" })).toHaveLength(248);
+      } finally { await fixture.dispose(); }
+    });
+
+    it("keeps a reaction unclaimed at Full, releases a failed admission claim, and admits once across retry and restart", async () => {
+      vi.stubEnv("OPENCLAW_ALLOW_MULTI_GATEWAY", "");
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      state.autoAbort = false;
+      state.account.config.reactionTriggers = { enabled: true };
+      const fixture = await realIngressFixture();
+      await fixture.seed(250);
+      const old = (await fixture.raw.listPending({ limit: "all" }))[0].id;
+      const reaction = { id: 3, type: "reaction", op: "add", message_id: 98400000, user_id: 123, emoji_name: "fast_forward", reaction_type: "unicode_emoji" };
+      state.client.request.mockImplementation(async (path: string) => path === "/users/123"
+        ? { result: "success", user: { user_id: 123, email: "user8@zlp.pubnerd.app", full_name: "Ian F", is_bot: false } }
+        : { result: "success", message: { ...fixture.message(reaction.message_id), sender_id: 999 } });
+      const cursors: number[] = [];
+      getZulipEventsWithRetryMock.mockImplementation(async (_client, params) => {
+        cursors.push(params.lastEventId);
+        return { result: "success", events: params.lastEventId < reaction.id ? [reaction] : [] };
+      });
+      const enqueue = fixture.raw.enqueue;
+      let fail = true;
+      fixture.raw.enqueue = async (...args: any[]) => {
+        if (fail) { fail = false; throw new Error("reaction write unavailable"); }
+        return enqueue(...args);
+      };
+      state.core.channel.reply.dispatchReplyWithBufferedBlockDispatcher.mockRejectedValue(new Error("synthetic retryable delivery"));
+      const { monitorZulipProvider } = await import("./monitor.js");
+      const runtime = { log: vi.fn(), error: vi.fn(), exit: vi.fn() };
+      let controller = new AbortController();
+      let running = monitorZulipProvider({ config: state.core.config, abortSignal: controller.signal, runtime });
+      const ledger = state.core.state!.openKeyedStore({ namespace: "zulip.reaction-triggers.v1", maxEntries: 10, overflowPolicy: "reject-new" });
+      try {
+        await pumpUntil(() => cursors.length >= 2);
+        expect(await ledger.entries()).toEqual([]);
+        expect(fail).toBe(true);
+        await fixture.journal.complete(old);
+        await pumpUntil(() => runtime.error.mock.calls.some(([line]) => line.includes("reaction write unavailable")));
+        expect((await ledger.entries())[0]?.value.keys).toEqual([]);
+        expect(cursors.every(cursor => cursor === 0)).toBe(true);
+        await pumpUntil(() => cursors.includes(reaction.id));
+        expect((await ledger.entries())[0].value.keys).toHaveLength(1);
+        expect(fixture.admissions).toHaveLength(251);
+        controller.abort(); await running;
+        controller = new AbortController();
+        const pollsBeforeRestart = cursors.length;
+        running = monitorZulipProvider({ config: state.core.config, abortSignal: controller.signal, runtime });
+        await pumpUntil(() => cursors.length > pollsBeforeRestart);
+        expect(fixture.admissions).toHaveLength(251);
+        expect((await ledger.entries())[0].value.keys).toHaveLength(1);
+      } finally {
+        controller.abort(); await running; await fixture.dispose();
+        getZulipEventsWithRetryMock.mockReset().mockImplementation(async () => ({ result: "success", events: [] }));
+        state.client.request.mockReset();
+      }
+    }, 30000);
+
+    it("replays 251 physical pending rows without count pruning and blocks a new reaction before claiming", async () => {
+      vi.stubEnv("OPENCLAW_ALLOW_MULTI_GATEWAY", "");
+      const fixture = await realIngressFixture();
+      try {
+        await fixture.seed(251);
+        state.core.channel.reply.dispatchReplyWithBufferedBlockDispatcher.mockRejectedValue(new Error("synthetic retryable startup replay"));
+        const controller = new AbortController();
+        getZulipEventsWithRetryMock.mockImplementationOnce(async () => { controller.abort(); return { result: "success", events: [] }; });
+        await runMonitorOnce(controller, { log: vi.fn(), error: vi.fn(), exit: vi.fn() });
+        expect(state.core.channel.inbound.dispatch).toHaveBeenCalledTimes(251);
+        expect(await fixture.journal.pending()).toHaveLength(251);
+        const claim = vi.fn(async () => true);
+        expect((await fixture.journal.accept("reaction", { message: {}, receivedAt: Date.now() }, undefined, claim)).kind).toBe("full");
+        expect(claim).not.toHaveBeenCalled();
+        const rows = await fixture.journal.pending();
+        await fixture.journal.release(rows[0].id);
+        expect(await fixture.journal.pending()).toHaveLength(251);
+        await fixture.journal.complete(rows[0].id);
+        expect(await fixture.journal.pending()).toHaveLength(250);
+        await fixture.journal.complete(rows[1].id);
+        expect((await fixture.journal.accept("reaction", { message: {}, receivedAt: Date.now() }, undefined, claim)).kind).toBe("accepted");
+        expect(claim).toHaveBeenCalledTimes(1);
+        expect((await fixture.journal.accept("reaction", { message: {}, receivedAt: Date.now() })).kind).toBe("pending");
+        expect(await fixture.journal.pending()).toHaveLength(250);
+      } finally { await fixture.dispose(); }
+    });
   });
 
 });

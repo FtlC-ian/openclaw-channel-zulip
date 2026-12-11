@@ -52,18 +52,21 @@ Core's account abort cancels polling **and** accepted turns immediately. There i
 secondary turn signal or grace period waiting for a second core stop: pinned core serializes
 repeated stops behind the first stop promise. `gateway.stopAccount` joins the same teardown.
 
-The monitor waits for owned message tasks and durable completion/release before deleting
-its queue. Zulip's [`last_event_id`](https://zulip.com/api/get-events) acknowledges received
-events: with a durable journal, the next poll waits for admission checkpoints or terminal
-handling/drop, not ordinary agent completion. Pending admission is not acknowledged past
-before its recovery copy exists. Without a journal, existing live-fallback polling remains
-unchanged and has no durable-receive guarantee. If cancellation raced acceptance, the message is durably admitted before being
-released. The untouched tail of an already-received poll batch is journaled without new
-remote policy/metadata lookups, then replayed under the next monitor. Visible replies keep
-their durable completion protection; aborted no-send turns remain retryable. Replacement
-registration cannot overlap the prior monitor's settlement and queue deletion.
+The monitor waits for owned message tasks and durable completion/release before teardown.
+Zulip's [`last_event_id`](https://zulip.com/api/get-events) acknowledges received events,
+not completed agent turns. An ordered batch ledger advances only through a contiguous
+prefix of policy drops, durable admissions or duplicates; event IDs need not be consecutive.
+Full, retryable stream policy and failed resumed admissions hold that prefix. Capacity
+changes or a one-second abortable timer wake deferred polling, rather than a hot refetch.
 
-Queue deletion runs in `finally`, including failed durable startup replay. The HTTP retry
+In resumable mode, graceful stop keeps the queue and saves its safe prefix, leaving the
+unadmitted suffix on Zulip. Non-resumable mode preserves the untouched tail through the
+same broker and normal policy gates, stopping at Full, then follows fresh-queue behavior.
+Without a journal, live fallback has no durable-receive guarantee. Visible replies keep
+their completion protection; aborted no-send turns remain retryable. Replacement registration
+cannot overlap the prior monitor's settlement.
+
+Queue deletion runs in `finally` only in non-resumable mode. The HTTP retry
 layer removes abort listeners, aborts backoff, and does not retry an aborted fetch.
 Durable admission during cancellation is strict: it cannot use the normal live-delivery
 fallback. A failure in either aborted admission or untouched-tail preservation rejects
@@ -71,6 +74,41 @@ the monitor. Local polling/turn state is cleaned, but the unacknowledged server 
 retained and its ID logged rather than destroying the remaining recoverable copy.
 Removal clears account stream metadata and volatile dedupe; ordinary replacement retains
 volatile dedupe. Durable journals/completion receipts survive removal deliberately.
+
+### Queue continuity capabilities and bounds
+
+Mode is selected at monitor start: `resumable` requires atomic keyed checkpoint storage,
+a durable journal with raw `listPending({limit:"all"})` and `listClaims()`, and
+`OPENCLAW_ALLOW_MULTI_GATEWAY` not equal to `"1"`. The installed OpenClaw 2026.9.6
+host establishes state-directory exclusivity using the gateway-lifecycle coordinator and
+state lock file: `node_modules/openclaw/dist/gateway-lock-CYjRlApN.mjs` and
+`gateway-lock-Iihe0f2N.mjs`, around lines 230–280 (`gateway-lock-*.mjs` on other builds).
+This is a single-host-writer prerequisite, not a plugin distributed lease. Independent
+writers outside host ownership are unsupported. No plugin schema migration is needed.
+
+The journal's one-run broker serializes reserve/claim/accept, completion and release.
+Occupancy counts distinct physical pending, claimed, legacy and transient reserved IDs,
+not only identity-filtered replay rows. Startup replay uses raw reads; at or above 250,
+new admissions wait while replay can drain. The real SDK prune still applies TTL and
+completed retention; its pending count limit is floored at the existing physical count
+so an overfull startup drains without count eviction. Malformed raw rows are a storage
+integrity assumption. Release/failed delivery does not free capacity; completion does.
+
+Checkpoints bind realm origin, verified bot, registration fingerprint and queue generation.
+The safe prefix is saved before acknowledgment and every 200 events, below the 700-receipt
+cap. Failed saves stop launches and retry after 1, 2, 4 and 8 seconds (capped at 30 seconds).
+After five failures, the saved checkpoint is deleted before switching to non-resumable;
+failure to invalidate cannot permit further acknowledgment. Resumable persistence errors
+never fall back to live-only delivery. Queue expiry (response or thrown error) uses one
+replacement path and logs `queue expired, gap unrecovered in Phase A`; no history is read.
+
+This covers still-valid saved queues, not first-start history, server expiry/overload,
+30-day pending TTL, or transactional exactly-once external effects. A full journal can
+stall until operator action or restart; server expiry while stalled leaves a gap.
+Phase B is gated on observing that gap diagnostic in practice. Its upstream prerequisite
+is a transactional, non-evicting bounded admission API, no destructive unresolved pruning,
+and explicit expiry/dead-letter disposition; history must separate discovery from durable
+admission and retain receipts for the entire replay horizon. None is implemented in A.
 
 ## Directory cache invalidation
 

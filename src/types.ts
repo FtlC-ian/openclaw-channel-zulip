@@ -63,6 +63,7 @@ export type ZulipStreamRule = {
 };
 
 export type ZulipAccountConfig = {
+  eventQueue?: { idleTimeoutSeconds?: number };
   topicHistory?: ZulipTopicHistoryConfig;
   /** Optional display name for this account (used in CLI/UI lists). */
   name?: string;

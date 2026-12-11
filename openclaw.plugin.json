@@ -218,6 +218,13 @@
             "type": "object",
             "additionalProperties": true,
             "properties": {
+              "eventQueue": {
+                "type": "object",
+                "properties": {
+                  "idleTimeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 604800 }
+                },
+                "additionalProperties": false
+              },
               "name": {
                 "type": "string"
               },
@@ -781,6 +788,13 @@
           }
         },
         "properties": {
+          "eventQueue": {
+            "type": "object",
+            "properties": {
+              "idleTimeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 604800 }
+            },
+            "additionalProperties": false
+          },
           "name": {
             "type": "string"
           },

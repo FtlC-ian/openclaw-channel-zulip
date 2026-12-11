@@ -211,6 +211,7 @@ const requireOpenAllowFrom = (params: {
 const ZulipAccountSchemaBase = z
   .object({
     name: z.string().optional(),
+    eventQueue: z.object({ idleTimeoutSeconds: z.number().int().min(1).max(604800).optional() }).strict().optional(),
     capabilities: z.array(z.string()).optional(),
     topicHistory: TopicHistorySchema.optional(),
     markdown: MarkdownConfigSchema.optional(),

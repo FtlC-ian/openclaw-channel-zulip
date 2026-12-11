@@ -5773,6 +5773,90 @@ describe("reaction continuation ingress", () => {
   });
 
   describe("REAL-storage Phase A release gate", () => {
+    it("preserves authorized shutdown controls without side effects and handles them once after restart", async () => {
+      const fixture = await realIngressFixture();
+      const { zulipApprovalReactions } = await import("./approval-reactions.js");
+      const { buildApprovalPendingReplyPayload } = await import("openclaw/plugin-sdk/approval-runtime");
+      const { zulipQuestionZformStore } = await import("./question-zform.js");
+      const sender = "user8@zlp.pubnerd.app";
+      const approvalId = "9f832b3e-561c-47df-a95c-beb76511a55a";
+      const questionId = "ask_0123456789abcdef0123456789abcdef";
+      Object.assign(state.account.config, { dmPolicy: "pairing", allowFrom: [sender], groupAllowFrom: [sender] });
+      Object.assign(state.core.config.channels.zulip, {
+        url: state.account.baseUrl, email: state.account.email, apiKey: "fixture", allowFrom: [sender],
+      });
+      state.core.channel.commands.shouldHandleTextCommands.mockReturnValue(true);
+      state.core.channel.text.hasControlCommand.mockImplementation((text: string) => text.startsWith("/approve"));
+      state.core.channel.groups.resolveRequireMention.mockReturnValue(true);
+      state.upsertPairingRequest.mockResolvedValue({ code: "123456", created: true });
+      questionRuntimeMocks.resolveOption.mockReset().mockResolvedValue({ status: "answered", questionId, optionValue: "Production" });
+      zulipQuestionZformStore.clear();
+      const preparation = zulipQuestionZformStore.prepare({
+        channelData: { askUser: { questionId, optionValues: ["Production", "Staging"] } },
+        presentation: { blocks: [{ type: "buttons", buttons: [
+          { label: "Production", action: { type: "question", questionId, optionValue: "Production" } },
+          { label: "Staging", action: { type: "question", questionId, optionValue: "Staging" } },
+        ] }] },
+      })!;
+      expect(zulipQuestionZformStore.register({
+        preparation, accountId: "default", conversation: { kind: "stream", stream: "4", topic: "zulip-plugin-pr" },
+        authorizedSenderId: sender, sourceMessageId: "question-shutdown", sourceText: "Choose", client: state.client,
+      })).toBe(true);
+      const registerApproval = () => zulipApprovalReactions.register({
+        cfg: state.core.config, accountId: "default", messageId: "approval-shutdown", client: state.client, sourceText: "Approval required",
+        payload: buildApprovalPendingReplyPayload({ approvalId, approvalSlug: "9f832b3e", text: "Approval required", allowedDecisions: ["allow-once", "deny"] }),
+      });
+      const controller = new AbortController();
+      try {
+        await registerApproval();
+        state.sendMessageZulip.mockClear();
+        state.addZulipReaction.mockClear();
+        state.removeZulipReaction.mockClear();
+        state.editZulipMessage.mockClear();
+        state.deleteZulipMessage.mockClear();
+        const messages = [
+          { ...fixture.message(98510000), content: `/approve ${approvalId} allow-once` },
+          { ...fixture.message(98510001), content: `ocq1:${preparation.nonce}:0` },
+          { ...makePrivateMessage(98510002, "new@example.test"), timestamp: Math.floor(Date.now() / 1000) },
+          fixture.message(98510003),
+          { ...fixture.message(98510004), sender_email: "stranger@example.test", sender_id: 456, content: `/approve ${approvalId} deny` },
+        ];
+        getZulipEventsWithRetryMock.mockImplementationOnce(async () => {
+          controller.abort();
+          return { result: "success", events: messages.map((message, index) => ({ id: index + 1, type: "message", message })) };
+        });
+        await runMonitorOnce(controller);
+        expect((await fixture.raw.listPending({ limit: "all" })).map((row: any) => row.id))
+          .toContain(fixture.id(messages[0].id));
+        expect(approvalGatewayMocks.resolve).not.toHaveBeenCalled();
+        expect(questionRuntimeMocks.resolveOption).not.toHaveBeenCalled();
+        expect(state.upsertPairingRequest).not.toHaveBeenCalled();
+        expect(state.sendMessageZulip).not.toHaveBeenCalled();
+        expect(state.addZulipReaction).not.toHaveBeenCalled();
+        expect(state.removeZulipReaction).not.toHaveBeenCalled();
+        expect(state.editZulipMessage).not.toHaveBeenCalled();
+        expect(state.deleteZulipMessage).not.toHaveBeenCalled();
+        expect((await fixture.raw.listPending({ limit: "all" })).map((row: any) => row.id).sort())
+          .toEqual(messages.slice(0, 3).map(message => fixture.id(message.id)).sort());
+
+        // This harness mocks binding storage; restore the pending approval as the host observer does.
+        await registerApproval();
+        state.sendMessageZulip.mockClear();
+        await runMonitorOnce();
+        await runMonitorOnce();
+        expect(approvalGatewayMocks.resolve.mock.calls.map(([params]) => [params.approvalId, params.decision]))
+          .toEqual([[approvalId, "allow-once"]]);
+        expect(questionRuntimeMocks.resolveOption.mock.calls.map(([params]) => [params.questionId, params.optionValue]))
+          .toEqual([[questionId, "Production"]]);
+        expect(state.upsertPairingRequest.mock.calls.map(([params]) => params.id)).toEqual(["new@example.test"]);
+        expect(state.sendMessageZulip.mock.calls.map(([target]) => target)).toEqual(["user:new@example.test"]);
+        expect(await fixture.raw.listPending({ limit: "all" })).toEqual([]);
+        expect(state.core.channel.inbound.dispatch).not.toHaveBeenCalled();
+      } finally {
+        controller.abort(); zulipQuestionZformStore.clear(); zulipApprovalReactions.clearAccount("default"); await fixture.dispose();
+      }
+    });
+
     it("gates non-resumable shutdown preservation by mention policy and stops at Full", async () => {
       const fixture = await realIngressFixture();
       try {

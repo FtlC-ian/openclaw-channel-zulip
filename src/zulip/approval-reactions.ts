@@ -209,14 +209,21 @@ export class ZulipApprovalReactions {
     if (params.abortSignal?.aborted || !user.email || user.is_bot || user.is_active === false) return;
     await this.decide({ ...params, cfg: params.getConfig?.() ?? params.cfg, binding, senderId: user.email, senderName: user.full_name ?? undefined, decision });
   }
+  private matchCommand(params: { accountId: string; text: string; botUserId?: string; botEmail?: string }) {
+    const match = stripLeadingZulipApprovalBotMention(params.text, { userId: params.botUserId, email: params.botEmail }).match(/^\/approve\s+(\S+)\s+(allow-once|allow-always|deny)$/u);
+    if (!match) return;
+    const binding = [...this.bindings.values()].find(value => value.accountId === params.accountId && value.approvalId === match[1] && value.expiresAtMs > Date.now());
+    return binding ? { binding, decision: match[2] as ApprovalDecision } : undefined;
+  }
+  recognizesCommand(params: { accountId: string; text: string; botUserId?: string; botEmail?: string }): boolean {
+    return Boolean(this.matchCommand(params));
+  }
   async command(params: { abortSignal?: AbortSignal; getConfig?: () => OpenClawConfig; cfg: OpenClawConfig; accountId: string; senderId: string; senderName?: string; text: string; botUserId?: string; botEmail?: string }): Promise<boolean> {
     this.prune();
-    const match = stripLeadingZulipApprovalBotMention(params.text, { userId: params.botUserId, email: params.botEmail }).match(/^\/approve\s+(\S+)\s+(allow-once|allow-always|deny)$/u);
+    const match = this.matchCommand(params);
     if (!match) return false;
-    const binding = [...this.bindings.values()].find((value) => value.accountId === params.accountId && value.approvalId === match[1]);
-    if (!binding) return false;
     if (params.abortSignal?.aborted) return true;
-    await this.decide({ ...params, cfg: params.getConfig?.() ?? params.cfg, binding, decision: match[2] as ApprovalDecision });
+    await this.decide({ ...params, cfg: params.getConfig?.() ?? params.cfg, ...match });
     return true;
   }
   async observeTerminal(accountId: string, event: { event: string; payload?: unknown }): Promise<void> {

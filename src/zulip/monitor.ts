@@ -1020,37 +1020,14 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
         ? dmPolicy === "open" || senderAllowedForCommands
         : commandGate.commandAuthorized;
 
+    const needsPairing = kind === "dm" && dmPolicy === "pairing" && !senderAllowedForCommands && !isQuestionControl;
     if (kind === "dm") {
       if (dmPolicy === "disabled") {
         logVerboseMessage(`zulip: drop dm (dmPolicy=disabled sender=${senderIdentity})`);
         return;
       }
-      if (dmPolicy !== "open" && !senderAllowedForCommands) {
-        if (dmPolicy === "pairing" && !isQuestionControl) {
-          const { code, created } = await pairing.upsertPairingRequest({
-            id: senderIdentity,
-            meta: { name: senderName },
-          });
-          logVerboseMessage(`zulip: pairing request sender=${senderIdentity} created=${created}`);
-          if (created) {
-            try {
-              await sendMessageZulip(
-                `user:${senderIdentity}`,
-                core.channel.pairing.buildPairingReply({
-                  channel: "zulip",
-                  idLine: `Your Zulip email: ${senderIdentity}`,
-                  code,
-                }),
-                { cfg, accountId: messageAccount.accountId },
-              );
-              opts.statusSink?.({ lastOutboundAt: Date.now() });
-            } catch (err) {
-              logVerboseMessage(`zulip: pairing reply failed for ${senderIdentity}: ${String(err)}`);
-            }
-          }
-        } else {
-          logVerboseMessage(`zulip: drop dm sender=${senderIdentity} (dmPolicy=${dmPolicy})`);
-        }
+      if (dmPolicy !== "open" && !senderAllowedForCommands && !needsPairing) {
+        logVerboseMessage(`zulip: drop dm sender=${senderIdentity} (dmPolicy=${dmPolicy})`);
         return;
       }
     } else {
@@ -1084,7 +1061,54 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
       return;
     }
 
-    if (!options.preserveOnly && (opts.abortSignal?.aborted || monitorReactionShutdownStarted)) return ABORTED_INBOUND_MESSAGE;
+    const isApprovalControl = zulipApprovalReactions.recognizesCommand({
+      accountId: account.accountId, text: approvalCommandText, botUserId: String(botUserId), botEmail,
+    });
+    const earlyAction = needsPairing || isApprovalControl || isQuestionControl;
+    const shouldRequireMention =
+      kind !== "dm" &&
+      core.channel.groups.resolveRequireMention({
+        cfg,
+        channel: "zulip",
+        accountId: messageAccount.accountId,
+        groupId: channelId,
+        requireMentionOverride: inboundStreamPolicy?.requireMention ?? messageAccount.requireMention,
+      });
+    const shouldBypassMention =
+      isControlCommand && shouldRequireMention && !wasMentioned && commandAuthorized;
+    const effectiveWasMentioned = wasMentioned || shouldBypassMention || oncharTriggered;
+    const canDetectMention = true;
+    const shouldApplyOncharGate =
+      oncharEnabled && (kind === "dm" || inboundStreamPolicy?.requireMention !== false);
+    const bodySource = oncharTriggered ? oncharResult.stripped : rawText;
+    const bodyText = normalizeMention(bodySource, botUsername);
+    const passesMessageGates =
+      !(shouldApplyOncharGate && !oncharTriggered && !wasMentioned && !isControlCommand) &&
+      !(shouldRequireMention && !effectiveWasMentioned) && Boolean(bodyText);
+    if (!earlyAction && !passesMessageGates) return;
+
+    if (options.acceptInbound) {
+      const admission = await options.acceptInbound();
+      if (admission === "deferred") return DEFERRED_INBOUND_MESSAGE;
+      if (admission === "duplicate") return;
+    }
+    if (options.preserveOnly) return;
+    if (opts.abortSignal?.aborted || monitorReactionShutdownStarted) return ABORTED_INBOUND_MESSAGE;
+    if (needsPairing) {
+      const { code, created } = await pairing.upsertPairingRequest({ id: senderIdentity, meta: { name: senderName } });
+      logVerboseMessage(`zulip: pairing request sender=${senderIdentity} created=${created}`);
+      if (created) {
+        try {
+          await sendMessageZulip(`user:${senderIdentity}`, core.channel.pairing.buildPairingReply({
+            channel: "zulip", idLine: `Your Zulip email: ${senderIdentity}`, code,
+          }), { cfg, accountId: messageAccount.accountId });
+          opts.statusSink?.({ lastOutboundAt: Date.now() });
+        } catch (err) {
+          logVerboseMessage(`zulip: pairing reply failed for ${senderIdentity}: ${String(err)}`);
+        }
+      }
+      return;
+    }
     if (await zulipApprovalReactions.command({
       cfg,
       getConfig: opts.getConfig,
@@ -1118,45 +1142,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
       return;
     }
 
-    const shouldRequireMention =
-      kind !== "dm" &&
-      core.channel.groups.resolveRequireMention({
-        cfg,
-        channel: "zulip",
-        accountId: messageAccount.accountId,
-        groupId: channelId,
-        requireMentionOverride: inboundStreamPolicy?.requireMention ?? messageAccount.requireMention,
-      });
-    const shouldBypassMention =
-      isControlCommand && shouldRequireMention && !wasMentioned && commandAuthorized;
-    const effectiveWasMentioned = wasMentioned || shouldBypassMention || oncharTriggered;
-    const canDetectMention = true;
-
-    const shouldApplyOncharGate =
-      oncharEnabled && (kind === "dm" || inboundStreamPolicy?.requireMention !== false);
-    if (shouldApplyOncharGate && !oncharTriggered && !wasMentioned && !isControlCommand) {
-      return;
-    }
-
-    if (kind !== "dm" && shouldRequireMention) {
-      if (!effectiveWasMentioned) {
-        return;
-      }
-    }
-
-    const bodySource = oncharTriggered ? oncharResult.stripped : rawText;
-    const bodyText = normalizeMention(bodySource, botUsername);
-    if (!bodyText) {
-      return;
-    }
-
-    if (options.acceptInbound) {
-      const admission = await options.acceptInbound();
-      if (admission === "deferred") return DEFERRED_INBOUND_MESSAGE;
-      if (admission === "duplicate") return;
-    }
-    if (options.preserveOnly) return;
-
+    if (!passesMessageGates) return;
     const uploadUrls = extractZulipUploadUrls(message.content ?? "", baseUrl);
     const mediaPaths: string[] = [];
     const mediaTypes: string[] = [];

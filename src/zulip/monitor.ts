@@ -697,6 +697,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
   });
 
   let stopApprovalObserver = () => {};
+  let approvalRestorationReady = false;
 
   const activeMessageTasks = new Set<Promise<void>>();
   let inFlightMessages = 0;
@@ -1061,7 +1062,9 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
       return;
     }
 
-    const isApprovalControl = zulipApprovalReactions.recognizesCommand({
+    const replayedApprovalControl = options.replay && /^\/approve\s+\S+\s+(allow-once|allow-always|deny)$/u.test(approvalCommandText);
+    if (replayedApprovalControl && !approvalRestorationReady) throw new Error("Approval restoration unavailable; retain replayed control for retry");
+    const isApprovalControl = replayedApprovalControl || zulipApprovalReactions.recognizesCommand({
       accountId: account.accountId, text: approvalCommandText, botUserId: String(botUserId), botEmail,
     });
     const earlyAction = needsPairing || isApprovalControl || isQuestionControl;
@@ -1120,6 +1123,10 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
       botUserId: String(botUserId),
       botEmail,
     })) return;
+    if (replayedApprovalControl) {
+      await zulipApprovalReactions.replayUnboundCommand({ cfg: opts.getConfig?.() ?? cfg, getConfig: opts.getConfig, accountId: account.accountId, senderId: senderIdentity, text: approvalCommandText, abortSignal: opts.abortSignal, log: message => runtime.log?.(message) });
+      return;
+    }
 
     const questionControl = await zulipQuestionZformStore.intercept({
       message: questionMessage,
@@ -2807,10 +2814,12 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
     }
     });
     await reconcile(() => zulipQuestionZformStore.restore({ cfg, accountId: account.accountId, client, hostVersion: core.version }));
-    stopApprovalObserver = await startZulipApprovalObserver({
+    const approvalObserver = await startZulipApprovalObserver({
       cfg, accountId: account.accountId, zulipClient: client, abortSignal: opts.abortSignal,
       onError: (error) => runtime.error?.(`zulip: approval terminal observer failed: ${String(error)}`),
     });
+    stopApprovalObserver = approvalObserver;
+    approvalRestorationReady = await approvalObserver.restorationReady;
 
     await replayPendingDurableInboundMessages();
 

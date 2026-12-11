@@ -16,16 +16,19 @@ const installedOpenClawVersion = (await readJson(join(
 ))).version as string;
 const onPinnedOpenClaw = installedOpenClawVersion === pinnedOpenClawVersion;
 
-// Monitor contracts own ingress/draft behavior; real durable binding storage is
-// independently exercised by restart tests and the isolated four-host harness.
-vi.mock("openclaw/plugin-sdk/plugin-state-store-runtime", () => ({}));
+// Most monitor contracts omit binding storage; the approval replay regression
+// explicitly opts into real storage through the public SDK factory seam.
+const bindingStorageMock = vi.hoisted(() => ({ open: undefined as undefined | ((plugin: string, options: any) => any) }));
+vi.mock("openclaw/plugin-sdk/plugin-state-store-runtime", () => ({
+  createPluginStateKeyedStoreV2: (...args: [string, any]) => bindingStorageMock.open?.(...args),
+}));
 
 const approvalGatewayMocks = vi.hoisted(() => ({ resolve: vi.fn() }));
 vi.mock("openclaw/plugin-sdk/approval-gateway-runtime", () => ({ resolveApprovalOverGateway: approvalGatewayMocks.resolve }));
 
-const approvalObserverMocks = vi.hoisted(() => ({ create: vi.fn(), start: vi.fn(), stop: vi.fn() }));
+const approvalObserverMocks = vi.hoisted(() => ({ create: vi.fn(), start: vi.fn(), stop: vi.fn(), request: vi.fn() }));
 vi.mock("openclaw/plugin-sdk/gateway-runtime", () => ({
-  createOperatorApprovalsGatewayClient: approvalObserverMocks.create.mockImplementation(async () => ({ stop: approvalObserverMocks.stop })),
+  createOperatorApprovalsGatewayClient: approvalObserverMocks.create,
   startGatewayClientWhenEventLoopReady: approvalObserverMocks.start,
 }));
 
@@ -1019,6 +1022,13 @@ describe("reaction continuation ingress", () => {
     startZulipMonitorReactionLifecycles();
     state.botUser.id = 999;
     approvalObserverMocks.create.mockClear();
+    approvalObserverMocks.create.mockImplementation(async options => {
+      const client = { stop: approvalObserverMocks.stop, request: approvalObserverMocks.request };
+      queueMicrotask(() => options.onHelloOk());
+      return client;
+    });
+    approvalObserverMocks.request.mockReset().mockResolvedValue([]);
+    bindingStorageMock.open = undefined;
     approvalObserverMocks.start.mockClear();
     approvalObserverMocks.stop.mockClear();
     state.core = state.createCore();
@@ -5773,9 +5783,68 @@ describe("reaction continuation ingress", () => {
   });
 
   describe("REAL-storage Phase A release gate", () => {
+    const prepareApprovalReplay = async () => {
+      const fixture = await realIngressFixture();
+      const approvalId = "9f832b3e-561c-47df-a95c-beb76511a55a";
+      const sender = "user8@zlp.pubnerd.app";
+      Object.assign(state.account.config, { allowFrom: [sender], groupAllowFrom: [sender] });
+      Object.assign(state.core.config.channels.zulip, { url: state.account.baseUrl, email: state.account.email, apiKey: "fixture", allowFrom: [sender] });
+      state.core.channel.commands.shouldHandleTextCommands.mockReturnValue(true);
+      state.core.channel.text.hasControlCommand.mockReturnValue(true);
+      const message = { ...fixture.message(98511000), content: `/approve ${approvalId} allow-once` };
+      const { fingerprintZulipDurableInboundIdentity } = await import("./durable-receive.js");
+      await fixture.raw.enqueue(fixture.id(message.id), { message, receivedAt: Date.now(), identityFingerprint: fingerprintZulipDurableInboundIdentity(testDurableIdentity()) });
+      return { ...fixture, approvalId };
+    };
+
+    it.each(["failure", "timeout", "abort"])("retains replayed approval controls when observer restoration ends in %s", async mode => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const fixture = await prepareApprovalReplay();
+      const { zulipApprovalReactions } = await import("./approval-reactions.js");
+      const controller = new AbortController();
+      const restore = vi.spyOn(zulipApprovalReactions, "restore");
+      if (mode === "failure") restore.mockRejectedValueOnce(new Error("approval list unavailable"));
+      else approvalObserverMocks.create.mockImplementationOnce(async () => ({ stop: approvalObserverMocks.stop }));
+      const runtime = { log: vi.fn(), error: vi.fn(), exit: vi.fn() };
+      let done = false;
+      const running = runMonitorOnce(controller, runtime).finally(() => { done = true; });
+      try {
+        if (mode === "abort") {
+          await pumpUntil(() => approvalObserverMocks.start.mock.calls.length > 0);
+          controller.abort();
+        }
+        await pumpUntil(() => done);
+        await running;
+        expect(await fixture.raw.listPending({ limit: "all" })).toHaveLength(1);
+        expect(approvalGatewayMocks.resolve).not.toHaveBeenCalled();
+        expect(state.core.channel.inbound.dispatch).not.toHaveBeenCalled();
+        if (mode !== "abort") expect(runtime.error).toHaveBeenCalledWith(expect.stringContaining("Approval restoration unavailable"));
+      } finally { controller.abort(); await running; restore.mockRestore(); await fixture.dispose(); }
+    });
+
+    it.each(["exec", "plugin", "gone", "transport failure"])("routes an unbound replayed approval to typed resolution: %s", async outcome => {
+      const fixture = await prepareApprovalReplay();
+      const notFound = () => Object.assign(new Error("unknown or expired approval id"), { gatewayCode: "APPROVAL_NOT_FOUND" });
+      if (outcome === "plugin") approvalGatewayMocks.resolve.mockRejectedValueOnce(notFound());
+      if (outcome === "gone") approvalGatewayMocks.resolve.mockRejectedValue(notFound());
+      if (outcome === "transport failure") approvalGatewayMocks.resolve.mockRejectedValue(new Error("gateway disconnected"));
+      const runtime = { log: vi.fn(), error: vi.fn(), exit: vi.fn() };
+      try {
+        await runMonitorOnce(undefined, runtime);
+        expect(approvalGatewayMocks.resolve.mock.calls.map(([request]) => [request.approvalId, request.approvalKind]))
+          .toEqual((outcome === "plugin" || outcome === "gone" ? ["exec", "plugin"] : ["exec"]).map(kind => [fixture.approvalId, kind]));
+        expect(await fixture.raw.listPending({ limit: "all" })).toHaveLength(outcome === "transport failure" ? 1 : 0);
+        expect(state.core.channel.inbound.dispatch).not.toHaveBeenCalled();
+        if (outcome === "gone") expect(runtime.log).toHaveBeenCalledWith(expect.stringContaining("recognized no-op"));
+      } finally { await fixture.dispose(); }
+    });
+
     it("preserves authorized shutdown controls without side effects and handles them once after restart", async () => {
       const fixture = await realIngressFixture();
       const { zulipApprovalReactions } = await import("./approval-reactions.js");
+      const { startDurableBindings } = await import("./durable-bindings.js");
+      bindingStorageMock.open = (_plugin, options) => state.core.state!.openKeyedStore(options);
+      startDurableBindings();
       const { buildApprovalPendingReplyPayload } = await import("openclaw/plugin-sdk/approval-runtime");
       const { zulipQuestionZformStore } = await import("./question-zform.js");
       const sender = "user8@zlp.pubnerd.app";
@@ -5839,13 +5908,24 @@ describe("reaction continuation ingress", () => {
         expect((await fixture.raw.listPending({ limit: "all" })).map((row: any) => row.id).sort())
           .toEqual(messages.slice(0, 3).map(message => fixture.id(message.id)).sort());
 
-        // This harness mocks binding storage; restore the pending approval as the host observer does.
-        await registerApproval();
+        // Only the production observer/onHelloOk path restores the binding on restart.
+        let releaseRestoration!: (value: unknown) => void;
+        approvalObserverMocks.request.mockImplementationOnce(() => new Promise(resolve => { releaseRestoration = resolve; }));
         state.sendMessageZulip.mockClear();
-        await runMonitorOnce();
+        const restarting = runMonitorOnce();
+        await vi.waitFor(() => expect(releaseRestoration).toBeTypeOf("function"));
+        // The journal must still own the control while restoration is blocked.
+        expect((await fixture.raw.listPending({ limit: "all" })).map((row: any) => row.id)).toContain(fixture.id(messages[0].id));
+        expect(approvalGatewayMocks.resolve).not.toHaveBeenCalled();
+        expect(state.core.channel.inbound.dispatch).not.toHaveBeenCalled();
+        releaseRestoration([{ id: approvalId }]);
+        await restarting;
         await runMonitorOnce();
         expect(approvalGatewayMocks.resolve.mock.calls.map(([params]) => [params.approvalId, params.decision]))
           .toEqual([[approvalId, "allow-once"]]);
+        // Settlement must own the restored prompt, not the unbound fallback.
+        expect(state.editZulipMessage).toHaveBeenCalledTimes(1);
+        expect(state.editZulipMessage).toHaveBeenCalledWith(state.client, expect.objectContaining({ messageId: "approval-shutdown" }));
         expect(questionRuntimeMocks.resolveOption.mock.calls.map(([params]) => [params.questionId, params.optionValue]))
           .toEqual([[questionId, "Production"]]);
         expect(state.upsertPairingRequest.mock.calls.map(([params]) => params.id)).toEqual(["new@example.test"]);

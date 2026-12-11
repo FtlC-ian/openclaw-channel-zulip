@@ -26,6 +26,8 @@ contract. Existing dispatch/completion ownership and identity disposal remain in
 | Shutdown filtering and bounded preservation | Same REAL-storage suite plus existing policy tests | Unmentioned chatter consumes preservation capacity. Real suite asserts storage absence/presence; existing unit tests remain primary for the full permission/mention matrix and cancellation behavior. |
 | Non-resumable run followed by capability re-enable | Same REAL-storage suite, stale checkpoint / 801-completion case | A still-valid old queue can otherwise replay work after receipts are pruned. Accessible old checkpoints are invalidated before fresh registration; later startup never polls that old queue. |
 | Final checkpoint failure plus receive-preservation failure | Same REAL-storage suite, shutdown checkpoint case | A secondary final save must not mask the original failed receive; retained queue diagnostic and previous cursor remain observable. |
+| Abort while attempting admission at Full | Same REAL-storage suite, abort-preservation case | The explicit preservation error must not become successful acknowledgment or a new row. Asserts stored cursor 0, no second GET and no event admission. |
+| Capacity pause cadence and unchanged checkpoint writes | Same REAL-storage 100+200 cases | A one-second hot refetch or redundant checkpoint write is observable: no poll after one second, exactly one after 30 more seconds, and zero checkpoint updates during the unchanged stall. |
 
 The existing deferred-replay test no longer asserts a specific raw-read call count:
 the broker legitimately adds raw reads. Its observable retry, error and single
@@ -39,8 +41,10 @@ Those unit fixtures are not evidence for capacity or real pruning safety.
 
 Fail-before used **both actual `a6797af22ece` monitor and durable-receive sources**
 temporarily in this owned checkout, then restored the implementation. The live
-100+200 REAL-storage case failed on the assertion that all 100 old IDs survive
-(Vitest exit 1). The same live/resumed cases pass with the broker. Detailed raw
+100+200 REAL-storage case failed with 50 old and 200 incoming rows, instead of
+100 old and 150 incoming (Vitest exit 1). The receipt records the baseline commit
+and verifies each substituted file's actual Git blob matches that commit. The same
+live/resumed cases pass with the broker. Detailed raw
 output is retained under `/Volumes/WorkingSpace/openclaw/tmp/zulip148-fail-before.log`.
 
 ## Proof gaps / literal extraction-gate conflict

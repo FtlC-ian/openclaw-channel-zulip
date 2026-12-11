@@ -5799,6 +5799,44 @@ describe("reaction continuation ingress", () => {
       } finally { await fixture.dispose(); }
     });
 
+    it("throws abort preservation at Full without acknowledging or journaling the stopped event", async () => {
+      vi.stubEnv("OPENCLAW_ALLOW_MULTI_GATEWAY", "");
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      state.autoAbort = false;
+      const fixture = await realIngressFixture();
+      await fixture.seed(250);
+      state.core.channel.reply.dispatchReplyWithBufferedBlockDispatcher.mockRejectedValue(new Error("synthetic retryable delivery"));
+      const controller = new AbortController();
+      const read = fixture.raw.listClaims;
+      let armed = false;
+      fixture.raw.listClaims = async () => {
+        const claims = await read();
+        if (armed) { armed = false; controller.abort(); }
+        return claims;
+      };
+      getZulipEventsWithRetryMock.mockImplementationOnce(async () => {
+        armed = true;
+        return { result: "success", events: [{ id: 7, type: "message", message: fixture.message(98900000) }] };
+      });
+      const runtime = { log: vi.fn(), error: vi.fn(), exit: vi.fn() };
+      let done = false;
+      const settled = runMonitorOnce(controller, runtime).catch(error => error).finally(() => { done = true; });
+      try {
+        await pumpUntil(() => done);
+        expect((await settled).message).toContain("Zulip aborted receive preservation failed");
+        expect((await settled).message).toContain("ingress full");
+        expect(getZulipEventsWithRetryMock).toHaveBeenCalledTimes(1);
+        expect(deleteZulipQueueMock).not.toHaveBeenCalled();
+        expect(await fixture.raw.listPending({ limit: "all" })).toHaveLength(250);
+        expect(fixture.admissions).not.toContain(fixture.id(98900000));
+        const { openZulipQueueCheckpoint } = await import("./queue-checkpoint.js");
+        expect((await openZulipQueueCheckpoint(state.core.state, "default")!.load())?.lastEventId).toBe(0);
+      } finally {
+        controller.abort(); await settled; await fixture.dispose();
+        getZulipEventsWithRetryMock.mockReset().mockImplementation(async () => ({ result: "success", events: [] }));
+      }
+    });
+
     it("does not advance a prefix across an earlier deferred admission when later events finish first", async () => {
       vi.stubEnv("OPENCLAW_ALLOW_MULTI_GATEWAY", "");
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
@@ -5870,12 +5908,23 @@ describe("reaction continuation ingress", () => {
       try {
         await pumpUntil(() => calls.length >= 2);
         const full = await fixture.raw.listPending({ limit: "all" });
-        expect(full).toHaveLength(250);
-        expect(oldIds.every((id: string) => full.some((row: any) => row.id === id))).toBe(true);
-        expect(full.filter((row: any) => Number(row.payload.message.id) >= 98100000)).toHaveLength(150);
+        expect({ pending: full.length,
+          old: full.filter((row: any) => oldIds.includes(row.id)).length,
+          incoming: full.filter((row: any) => Number(row.payload.message.id) >= 98100000).length,
+        }).toEqual({ pending: 250, old: 100, incoming: 150 });
         expect(calls[1]).toBe(batch[149].id);
         expect((await checkpoint.load())?.lastEventId).toBe(batch[149].id);
         expect(registerZulipQueueMock).toHaveBeenCalledTimes(mode === "resumed" ? 0 : 1);
+        const openStore = state.core.state!.openKeyedStore;
+        const checkpointIndex = openStore.mock.calls.findLastIndex(([options]) => options.namespace === "zulip.queue-checkpoint.v1");
+        const writes = vi.spyOn(openStore.mock.results[checkpointIndex].value, "update");
+        const pollsAtFull = calls.length;
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(calls).toHaveLength(pollsAtFull);
+        await vi.advanceTimersByTimeAsync(30000);
+        expect(calls).toHaveLength(pollsAtFull + 1);
+        expect(writes).not.toHaveBeenCalled();
+        writes.mockRestore();
         controller.abort();
         await running;
         expect(deleteZulipQueueMock).not.toHaveBeenCalled();

@@ -1,5 +1,6 @@
 import { readdir, readFile, mkdtemp, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -591,7 +592,7 @@ function enableDurableInboundJournal(
 }
 
 async function realIngressFixture() {
-  const root = await mkdtemp("/Volumes/WorkingSpace/openclaw/tmp/zulip148-storage-");
+  const root = await mkdtemp(join(tmpdir(), "zulip148-storage-"));
   const dist = dirname(dirname(createRequire(import.meta.url).resolve("openclaw/plugin-sdk/core")));
   const file = (await readdir(dist)).find(name => /^ingress-queue-.*\.mjs$/.test(name))!;
   const { t: createQueue } = await import(pathToFileURL(join(dist, file)).href);

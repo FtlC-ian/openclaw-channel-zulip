@@ -3002,7 +3002,11 @@ describe("reaction continuation ingress", () => {
         }, () => sendMessageZulip(dm ? `user:${sender}` : "stream:debbie:zulip-plugin-pr", "Choose one", {
           cfg: state.core.config,
           channelData: { askUser: { questionId, optionValues: ["Staging", "Production"] } },
-          presentation: { blocks: [...(form === "poll" ? [{ type: "text" as const, text: "Choose carefully: production is live." }] : []), { type: "buttons", buttons: [
+          presentation: { blocks: [...(form === "poll" ? [
+            { type: "text" as const, text: "Where should this deploy?" },
+            { type: "text" as const, text: "- Staging\n- Production\n\nReply with the number or option text." },
+            { type: "text" as const, text: "Choose carefully: production is live." },
+          ] : []), { type: "buttons", buttons: [
             { label: "Staging", action: { type: "question", questionId, optionValue: "Staging" } },
             { label: "Production", action: { type: "question", questionId, optionValue: "Production" } },
           ] }] },
@@ -3017,10 +3021,10 @@ describe("reaction continuation ingress", () => {
         if (form === "poll") {
           const messages = state.client.request.mock.calls.filter(([path]) => path === "/messages");
           expect(messages).toHaveLength(2);
-          expect(new URLSearchParams(messages[0][1]!.body).get("content")).toBe("Choose one");
+          expect(new URLSearchParams(messages[0][1]!.body).get("content")).toBe("Choose carefully: production is live.");
           expect(new URLSearchParams(messages[0][1]!.body).has("widget_content")).toBe(false);
           expect(body.has("widget_content")).toBe(false);
-          expect(body.get("content")).toBe("/poll Choose carefully: production is live.\n(1) Staging\n(2) Production");
+          expect(body.get("content")).toBe("/poll Where should this deploy?\n(1) Staging\n(2) Production");
         }
         const content = form === "native" ? widget.extra_data.choices[1].reply : '<ol start="2"><li>Production</li></ol>';
 
@@ -3110,7 +3114,13 @@ describe("reaction continuation ingress", () => {
     }
   });
 
-  it.each(["2", "Production"])("dispatches expired poll text %s as an ordinary agent message", async content => {
+  it.each([
+    { content: "2", expired: true },
+    { content: "Production", expired: true },
+    { content: "Something else", expired: true },
+    { content: "Something else", expired: false },
+    { content: "Other", expired: false },
+  ])("dispatches poll free text or expired answers: $content / expired=$expired", async ({ content, expired }) => {
     const { zulipQuestionZformStore: store } = await import("./question-zform.js");
     store.clear();
     questionRuntimeMocks.resolveOption.mockClear();
@@ -3127,7 +3137,7 @@ describe("reaction continuation ingress", () => {
       conversation: { kind: "stream", stream: "4", topic: "zulip-plugin-pr" },
       authorizedSenderId: sender, sourceMessageId: "9100", sourceText: preparation.pollContent! });
     try {
-      await questionRuntimeMocks.registerChannelDelivery.mock.calls[0][0].finalize("Expired");
+      if (expired) await questionRuntimeMocks.registerChannelDelivery.mock.calls[0][0].finalize("Expired");
       state.sendMessageZulip.mockClear();
       state.pollResponses = [{ result: "success", events: [{ id: 1, type: "message",
         message: { ...makeChannelMessage(++state.nextQuestionMessageId), content } }] }];

@@ -52,6 +52,7 @@ type QuestionButton = {
 
 export type ZulipQuestionZformPreparation = {
   pollContent?: string;
+  pollContext?: string;
   nonce: string;
   questionId: string;
   optionValues: string[];
@@ -215,6 +216,29 @@ function resolveHeading(presentation: MessagePresentation | undefined): string {
 
 function pollLine(value: string): string {
   return value.replace(/[\s\x1c-\x1e\x85]+/gu, " ").trim();
+}
+
+function pollPresentation(presentation: MessagePresentation | undefined): { pollHeading: string; pollContext: string } {
+  const guidance = new Set([
+    "Reply with the number or option text.",
+    "Reply with the number, the option text, or your own answer.",
+    "Other: reply with your own answer.",
+  ]);
+  const prose = (presentation?.blocks ?? []).flatMap(block => {
+    if (block.type !== "text") return [];
+    const text = block.text.trim();
+    // Core emits the option descriptions and reply guidance in one text block.
+    if (text.startsWith("- ") && guidance.has(text.split("\n").at(-1)!.trim())) return [];
+    const clean = text.split("\n").filter(line => !guidance.has(line.trim())).join("\n").trim();
+    return clean ? [clean] : [];
+  });
+  const prompt = prose.shift();
+  const title = presentation?.title?.trim();
+  return {
+    pollHeading: pollLine(title && prompt && pollLine(title) !== pollLine(prompt)
+      ? `${title}: ${prompt}` : prompt || title || "Choose an option"),
+    pollContext: prose.join("\n\n"),
+  };
 }
 
 async function boundedPollOperation<T>(signal: AbortSignal | undefined, operation: (signal: AbortSignal) => Promise<T>): Promise<T> {
@@ -470,8 +494,9 @@ export class ZulipQuestionZformStore {
     }
     const nonce = randomBytes(16).toString("base64url");
     const labels = buttons.map((button, index) => pollOption(button.label, index));
+    const poll = widget === "poll" ? pollPresentation(payload.presentation) : undefined;
     return {
-      ...(widget === "poll" ? { pollContent: `/poll ${pollLine(resolveHeading(payload.presentation))}\n${labels.join("\n")}` } : {}),
+      ...(poll ? { pollContent: `/poll ${poll.pollHeading}\n${labels.join("\n")}`, pollContext: poll.pollContext } : {}),
       nonce,
       questionId: binding.questionId,
       optionValues: binding.optionValues,

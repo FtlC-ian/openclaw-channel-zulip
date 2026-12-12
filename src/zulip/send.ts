@@ -451,9 +451,10 @@ export async function sendMessageZulip(
     channelData: opts.channelData,
   });
   if (questionPreparation?.pollContent) {
-    if (message.trim()) {
-      if (target.kind === "user") await sendZulipPrivateMessage(client, { to: target.email, content: message });
-      else await sendZulipStreamMessage(client, { stream: target.stream, topic: target.topic, content: message });
+    const context = questionPreparation.pollContext;
+    if (context) {
+      if (target.kind === "user") await sendZulipPrivateMessage(client, { to: target.email, content: context });
+      else await sendZulipStreamMessage(client, { stream: target.stream, topic: target.topic, content: context });
     }
     message = questionPreparation.pollContent;
   }

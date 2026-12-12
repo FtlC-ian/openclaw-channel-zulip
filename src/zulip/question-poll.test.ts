@@ -340,6 +340,8 @@ describe("native poll question bindings", () => {
   });
 
   it.each([
+    { text: "2" },
+    { text: "production" },
     { text: "Production" },
     { text: "Production", html: '<ol start="2"><li>Production</li></ol>' },
   ])("settles poll questions through existing text/list fallback: $html", async selection => {

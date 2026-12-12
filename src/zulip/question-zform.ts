@@ -38,7 +38,7 @@ type ZulipQuestionBinding = {
   expiresAt: number;
   terminal: boolean;
   resolving: boolean;
-  poll?: { client: ZulipClient; logWarn?: (message: string) => void };
+  poll?: { client: ZulipClient; logWarn?: (message: string) => void; expired?: boolean; editQueue?: Promise<void> };
   restored?: boolean;
   durable?: DurableRecord;
   durableReady?: Promise<void>;
@@ -543,8 +543,7 @@ export class ZulipQuestionZformStore {
     if (!binding.poll) binding.durableReady = durableBindings.claim(`question:${accountId}:${binding.nonce}`, { kind: "question", accountId, scope: bindingScope(params.client), messageId: sourceMessageId, id: binding.questionId, nonce: binding.nonce, conversation: binding.conversation, senderHash: params.restoredRecord?.senderHash ?? bindingHash(senderId), optionHashes: params.restoredRecord?.optionHashes ?? binding.optionValues.map(value => bindingHash(value.trim().toLowerCase())), expiresAt: binding.expiresAt }, params.restoredRecord?.generation).then(record => { binding.durable = record; });
     binding.cleanupTimer = setTimeout(() => {
       if (binding.terminal || binding.resolving) return;
-      this.markTerminal(binding);
-      void this.updatePoll(binding, "Expired: reply in text to answer");
+      this.expireBinding(binding);
     }, Math.max(0, binding.expiresAt - Date.now()));
     binding.cleanupTimer.unref?.();
     try {
@@ -554,9 +553,12 @@ export class ZulipQuestionZformStore {
         finalize: async (statusLine) => {
           if (binding.poll) {
             if (binding.terminal || binding.resolving) return;
+            if (/^(?:expired|timed out)\b/iu.test(statusLine)) {
+              this.expireBinding(binding);
+              return;
+            }
             this.markTerminal(binding);
-            void this.updatePoll(binding, /^(?:expired|timed out)\b/iu.test(statusLine)
-              ? "Expired: reply in text to answer" : statusLine);
+            void this.updatePoll(binding, statusLine);
             return;
           }
           await binding.durableReady;
@@ -612,7 +614,7 @@ export class ZulipQuestionZformStore {
       return true;
     }
     const selection = parseFallbackSelection(message);
-    return Boolean(selection && this.identityBindings(message).some((binding) =>
+    return Boolean(selection && this.fallbackBindings(message).some((binding) =>
       resolveFallbackOption(binding, selection).kind !== "none",
     ));
   }
@@ -663,7 +665,17 @@ export class ZulipQuestionZformStore {
     }
   }
 
-  private async updatePoll(binding: ZulipQuestionBinding, question: string): Promise<void> {
+  private updatePoll(binding: ZulipQuestionBinding, question: string): Promise<void> {
+    const poll = binding.poll;
+    if (!poll) return Promise.resolve();
+    const edit = () => this.sendPollEdit(binding, question);
+    const pending = poll.editQueue ? poll.editQueue.then(edit) : edit();
+    poll.editQueue = pending;
+    void pending.then(() => { if (poll.editQueue === pending) poll.editQueue = undefined; });
+    return pending;
+  }
+
+  private async sendPollEdit(binding: ZulipQuestionBinding, question: string): Promise<void> {
     if (!binding.poll) return;
     try {
       const body = new URLSearchParams({ message_id: binding.sourceMessageId, msg_type: "widget",
@@ -681,6 +693,27 @@ export class ZulipQuestionZformStore {
       binding.authorizedSenderId === (binding.restored ? bindingHash(normalizeIdentity(message.senderId)) : normalizeIdentity(message.senderId)) &&
       conversationsMatch(binding.conversation, message.conversation),
     );
+  }
+
+  private fallbackBindings(message: ZulipQuestionControlMessage): ZulipQuestionBinding[] {
+    return this.identityBindings(message).filter(binding => !binding.poll ||
+      (!binding.poll.expired && (binding.terminal || binding.expiresAt > Date.now())));
+  }
+
+  private expireBinding(binding: ZulipQuestionBinding): void {
+    if (binding.terminal) return;
+    if (binding.poll) binding.poll.expired = true;
+    this.markTerminal(binding);
+    void this.updatePoll(binding, "Expired: reply in text to answer");
+  }
+
+  private failedSettlement(binding: ZulipQuestionBinding): void {
+    if (binding.terminal) return;
+    binding.resolving = false;
+    if (binding.poll) {
+      if (binding.expiresAt <= Date.now()) this.expireBinding(binding);
+      else void this.updatePoll(binding, "Couldn't submit - tap again or reply in text");
+    }
   }
 
   async intercept(params: {
@@ -705,7 +738,7 @@ export class ZulipQuestionZformStore {
     await binding?.durableReady;
     if (!binding || binding.terminal || binding.expiresAt <= Date.now()) {
       if (binding) {
-        this.markTerminal(binding);
+        this.expireBinding(binding);
       }
       return { recognized: true, status: "stale", feedback: "That question is no longer active." };
     }
@@ -749,14 +782,9 @@ export class ZulipQuestionZformStore {
       void this.updatePoll(binding, `Answered: ${optionValue} by ${params.message.senderName || params.message.senderId}`);
       return { recognized: true, status: "answered", optionValue: result.optionValue };
     } catch (error) {
-      if (!binding.terminal) {
-        binding.resolving = false;
-      }
+      this.failedSettlement(binding);
       params.logDebug?.(`zulip: ask_user option resolution failed: ${String(error)}`);
-      if (binding.poll) {
-        void this.updatePoll(binding, "Couldn't submit - tap again or reply in text");
-        if (params.questionVote) throw error;
-      }
+      if (binding.poll && params.questionVote) throw error;
       return { recognized: true, status: "rejected", feedback: "That question answer could not be submitted." };
     }
   }
@@ -777,7 +805,7 @@ export class ZulipQuestionZformStore {
       return { recognized: false };
     }
 
-    const identityBindings = this.identityBindings(params.message);
+    const identityBindings = this.fallbackBindings(params.message);
     const now = Date.now();
     const activeBindings = identityBindings.filter(
       (binding) => !binding.terminal && binding.expiresAt > now,
@@ -826,6 +854,10 @@ export class ZulipQuestionZformStore {
     const optionValue = resolution.optionValue;
 
     await binding.durableReady;
+    if (binding.poll && (binding.poll.expired || (!binding.terminal && binding.expiresAt <= Date.now()))) {
+      this.expireBinding(binding);
+      return { recognized: false };
+    }
     if (binding.poll && (binding.resolving || binding.terminal || binding.expiresAt <= Date.now())) {
       return { recognized: true, status: "stale", feedback: "That question is no longer active." };
     }
@@ -855,11 +887,8 @@ export class ZulipQuestionZformStore {
       void this.updatePoll(binding, `Answered: ${optionValue} by ${params.message.senderName || params.message.senderId}`);
       return { recognized: true, status: "answered", optionValue: result.optionValue };
     } catch (error) {
-      if (!binding.terminal) {
-        binding.resolving = false;
-      }
+      this.failedSettlement(binding);
       params.logDebug?.(`zulip: ask_user fallback resolution failed: ${String(error)}`);
-      if (binding.poll) void this.updatePoll(binding, "Couldn't submit - tap again or reply in text");
       return { recognized: true, status: "rejected", feedback: "That question answer could not be submitted." };
     }
   }

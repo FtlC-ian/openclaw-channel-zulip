@@ -3110,6 +3110,37 @@ describe("reaction continuation ingress", () => {
     }
   });
 
+  it.each(["2", "Production"])("dispatches expired poll text %s as an ordinary agent message", async content => {
+    const { zulipQuestionZformStore: store } = await import("./question-zform.js");
+    store.clear();
+    questionRuntimeMocks.resolveOption.mockClear();
+    questionRuntimeMocks.registerChannelDelivery.mockClear();
+    const sender = "user8@zlp.pubnerd.app";
+    state.account.config.allowFrom = [sender];
+    state.account.config.groupAllowFrom = [sender];
+    const questionId = "ask_0123456789abcdef0123456789abcdef";
+    const preparation = store.prepare({ channelData: { askUser: { questionId, optionValues: ["Staging", "Production"] } },
+      presentation: { blocks: [{ type: "buttons", buttons: ["Staging", "Production"].map(optionValue => ({
+        label: optionValue, action: { type: "question", questionId, optionValue },
+      })) }] } }, "poll")!;
+    store.register({ preparation, accountId: "default", client: state.client,
+      conversation: { kind: "stream", stream: "4", topic: "zulip-plugin-pr" },
+      authorizedSenderId: sender, sourceMessageId: "9100", sourceText: preparation.pollContent! });
+    try {
+      await questionRuntimeMocks.registerChannelDelivery.mock.calls[0][0].finalize("Expired");
+      state.sendMessageZulip.mockClear();
+      state.pollResponses = [{ result: "success", events: [{ id: 1, type: "message",
+        message: { ...makeChannelMessage(++state.nextQuestionMessageId), content } }] }];
+      await runMonitorOnce();
+      expect(state.core.channel.inbound.buildContext).toHaveBeenCalledTimes(1);
+      expect(state.core.channel.reply.dispatchReplyWithBufferedBlockDispatcher).toHaveBeenCalledTimes(1);
+      expect(questionRuntimeMocks.resolveOption).not.toHaveBeenCalled();
+      expect(state.sendMessageZulip).not.toHaveBeenCalled();
+    } finally {
+      store.clear();
+    }
+  });
+
   it("does not consume the unrelated single-item ordered-list content observed in message 58261", async () => {
     const { zulipQuestionZformStore } = await import("./question-zform.js");
     questionRuntimeMocks.resolveOption.mockClear();

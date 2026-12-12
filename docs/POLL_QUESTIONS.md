@@ -71,6 +71,16 @@ No SDK/dependency/config changes are permitted in this pass.
   Terminal edits are detached and independently bounded, and failures log at warn.
   Expiry cannot win while resolution is in flight; already-terminal/denied
   settlement results also edit the poll to their terminal heading.
+  If an in-flight vote or typed settlement fails after expiry, its failure path
+  marks the poll expired instead of advertising another tap. Expired polls release
+  numeric and exact-label text replies to ordinary inbound routing (with normal
+  message/policy gates), while later votes remain ignored. Answered/cancelled
+  duplicate controls remain stale. Zform behavior is unchanged: its terminal
+  replacement appends the Gateway status and does not add the poll-specific
+  invitation to reply in text.
+  Heading edits are serialized per poll, each with its own 10-second deadline;
+  an earlier retry edit must finish or abort before a later terminal edit starts.
+  The edit chain stays detached from settlement and ordered-prefix acknowledgement.
   Poll votes do not consume
   ingress journal capacity or claim reaction continuations. Poll recovery is
   explicitly out of Phase 1 scope.
@@ -158,6 +168,38 @@ and `git diff --check` passed. All commands used the existing unchanged
 `node_modules` and `TMPDIR=/Volumes/WorkingSpace/openclaw/tmp`; no install, push,
 PR, external comment or global configuration change. Default zform and approval
 code/configuration are untouched.
+
+### Final fix cycle: expiry, text routing and edit ordering
+
+Structural constraints above remain unchanged: memory-only poll lifecycle,
+canonical Gateway settlement, existing monitor policy gates, detached/bounded
+edits, and zform durability/replacement behavior. No monitor production change
+is needed: both its control classification and interception now exclude expired
+poll text, so ordinary dispatch remains the owner of expired typed answers.
+
+`skills_read(name="test-value-audit")` was attempted again and is unavailable.
+Manual test-value gate:
+
+| Contract / credible regression | Primary owner and overlap disposition | Red evidence at ddb87ff (new tests only) |
+| --- | --- | --- |
+| Failed settlement crossing expiry cannot strand retry guidance | Store fake-clock vote/typed cases exercise both public entry paths and actual edit HTTP requests; existing accepted-in-flight case retains the opposite outcome | Both cases received `Couldn't submit - tap again or reply in text`, expected `Expired: reply in text to answer` |
+| Expired numbers/labels reach the agent; votes remain ignored and answered duplicates stay stale | Monitor cases own actual ordinary dispatch; store cases independently own timer/external expiry classification, ignored votes and duplicate semantics. Updated prior stale-expiry assertion rather than retaining contradictory coverage | Two monitor cases: buildContext expected 1 call, received 0; three store cases still recognized expired replies |
+| A slow retry edit cannot overwrite Answered; stalled edit cannot hold settlement/next edit forever | Real-client transport completion/abort fault injection owns final displayed heading; existing stalled-terminal test still owns ack-independent completion | Completion case ended at `Couldn't submit...` instead of `Answered: Production by Alice`; timeout case already passed baseline and retains bounded-recovery coverage |
+
+Red log `/Volumes/WorkingSpace/openclaw/tmp/zulip149-final-red.log`: 8 failed,
+1 passed, 341 skipped. Focused green: 3 files / 412 tests. Final verification:
+42 Vitest files / 1,243 tests passed, all 15 Node script tests passed;
+build/TypeScript, manifest consistency, 36 SDK exports and `git diff --check`
+passed. Logs: `zulip149-final-focused.log`, `zulip149-final-full.log` and
+`zulip149-final-build.log` under `/Volumes/WorkingSpace/openclaw/tmp`.
+All verification used existing dependencies and that directory as `TMPDIR`;
+no install, push, external comment or configuration change. No new public or
+test-only seam: added lifecycle/edit helpers are private, called by production
+timer/finalizer/settlement/classification paths. Caller checks cover monitor
+`recognizes`/`intercept`/`readVote`, send registration, durable recovery and zform
+terminal copy. Transport fault injection proves local ordering and cancellation,
+not a server-side guarantee for requests already accepted before an HTTP abort.
+Live Zulip/Gateway smoke remains a parent-owned gate; no install or deployment.
 
 ### Verification receipt (implementation)
 

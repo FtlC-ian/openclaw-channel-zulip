@@ -122,6 +122,58 @@ describe("native poll question bindings", () => {
     expect(await answer()).toMatchObject({ status: "answered" });
   });
 
+  it.each(["vote", "typed"])("expires after a failed %s settlement crosses the expiry timer", async mode => {
+    vi.useFakeTimers();
+    register();
+    let fail!: () => void;
+    gateway.resolveOption.mockImplementationOnce(() => new Promise((_resolve, reject) => {
+      fail = () => reject(new Error("network unavailable"));
+    }));
+    await vi.advanceTimersByTimeAsync(60 * 60 * 1000 - 5000);
+    const pending = mode === "vote" ? answer() : store.intercept({ cfg: {}, message: {
+      accountId: "default", conversation, senderId: identity.email, text: "2",
+    } });
+    const result = mode === "vote" ? expect(pending).rejects.toThrow("network unavailable")
+      : expect(pending).resolves.toMatchObject({ status: "rejected" });
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(edits).toEqual([]);
+    fail();
+    await result;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(edits).toEqual([{ type: "question", question: "Expired: reply in text to answer" }]);
+    await answer();
+    expect(gateway.resolveOption).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["complete", "timeout"])("orders a slow retry edit before Answered when the edit ends by %s", async mode => {
+    vi.useFakeTimers();
+    register();
+    const original = fetchImpl.getMockImplementation()!;
+    let finish!: () => void;
+    let heading = "";
+    const sent: string[] = [];
+    fetchImpl.mockImplementation(async (url, init) => {
+      if (!String(url).endsWith("/submessage")) return original(url, init);
+      const question = JSON.parse(new URLSearchParams(init?.body as URLSearchParams).get("content")!).question;
+      sent.push(question);
+      if (question.startsWith("Couldn't")) await new Promise<void>((resolve, reject) => {
+        finish = resolve;
+        init?.signal?.addEventListener("abort", () => reject(init.signal!.reason), { once: true });
+      });
+      heading = question;
+      return Response.json({ result: "success" });
+    });
+    gateway.resolveOption.mockRejectedValueOnce(new Error("network unavailable"));
+    await expect(answer()).rejects.toThrow("network unavailable");
+    expect(sent).toEqual(["Couldn't submit - tap again or reply in text"]);
+    expect(await answer()).toMatchObject({ status: "answered" });
+    if (mode === "complete") finish();
+    else await vi.advanceTimersByTimeAsync(10000);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sent).toEqual(["Couldn't submit - tap again or reply in text", "Answered: Production by Alice"]);
+    expect(heading).toBe("Answered: Production by Alice");
+  });
+
   it("does not wait for a stalled terminal edit after successful settlement", async () => {
     vi.useFakeTimers();
     register();
@@ -308,16 +360,29 @@ describe("native poll question bindings", () => {
     await vi.waitFor(() => expect(log).toHaveBeenCalledWith(expect.stringContaining("unable to edit poll question 9001")));
   });
 
-  it("edits expiry once, then ignores votes and rejects stale numeric fallback", async () => {
+  it.each(["2", "Production"])("edits expiry once, ignores votes and releases expired text %s", async text => {
     vi.useFakeTimers();
     register();
     await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
     expect(edits).toEqual([{ type: "question", question: "Expired: reply in text to answer" }]);
     await answer();
-    expect(await store.intercept({ cfg: {}, message: { accountId: "default", conversation,
-      senderId: identity.email, text: "2" } })).toMatchObject({ status: "stale" });
+    const message = { accountId: "default", conversation, senderId: identity.email, text };
+    expect(store.recognizes(message)).toBe(false);
+    expect(await store.intercept({ cfg: {}, message })).toEqual({ recognized: false });
     expect(gateway.resolveOption).not.toHaveBeenCalled();
     expect(edits).toHaveLength(1);
+  });
+
+  it("releases typed replies after external expiry but still consumes answered duplicates", async () => {
+    register();
+    await gateway.registerChannelDelivery.mock.calls[0][0].finalize("Timed out");
+    const message = { accountId: "default", conversation, senderId: identity.email, text: "2" };
+    expect(store.recognizes(message)).toBe(false);
+    expect(await store.intercept({ cfg: {}, message })).toEqual({ recognized: false });
+    store.clear();
+    register();
+    await answer();
+    expect(await store.intercept({ cfg: {}, message })).toMatchObject({ status: "stale" });
   });
 
   it.each(["Cancelled", "Timed out"])("keeps external %s finalization visible and ignores later votes", async status => {

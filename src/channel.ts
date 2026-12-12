@@ -344,6 +344,7 @@ export const zulipPlugin = {
     resolveRequireMention: resolveZulipGroupRequireMention,
   },
   agentPrompt: {
+    questionInputMode: "buttons",
     messageToolHints: ({ cfg, accountId }) => {
       const level = resolveAgentReactionGuidance(cfg, accountId);
       if (!level) {
@@ -567,4 +568,7 @@ export const zulipPlugin = {
   },
 } as ChannelPlugin<ResolvedZulipAccount> & {
   approvalCapability: typeof zulipApprovalAuth;
+  agentPrompt: NonNullable<ChannelPlugin<ResolvedZulipAccount>["agentPrompt"]> & {
+    questionInputMode: "buttons";
+  };
 };

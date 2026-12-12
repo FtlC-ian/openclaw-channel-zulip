@@ -26,6 +26,15 @@ https://github.com/zulip/zulip/tree/13.4 (files named above).
 
 ## Implemented decisions
 
+On OpenClaw 2026.12+, `agentPrompt.questionInputMode: "buttons"` is required
+for core to offer `ask_user` on Zulip, for both zform and polls. Core reads this
+static inbound-channel capability, not a per-account hook. Widget selection
+remains per account. A narrow local extension of the pinned 2026.9.6 channel
+prompt type declares the newer field without changing SDK dependencies.
+Core's prompt builder omits native presentation and canonical `optionValues`
+for multi-select, multi-question and free-text prompts. They retain the core's
+readable text and typed-answer guidance; neither widget mode binds them.
+
 Review-cycle constraints: vote HTTP work must be abortable and bounded at 10 s;
 permanent missing records must not poison the queue prefix. The pinned 2026.9.6
 `resolveOption` API accepts neither a signal nor a timeout (and ignores extra

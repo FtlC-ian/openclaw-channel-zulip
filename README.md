@@ -49,10 +49,13 @@ delete failure can leave residue. This is not account-wide rate limiting.
 Legacy errors retain configured `errorText`; silent/cancelled turns remove the
 legacy placeholder. These behaviors do not imply guaranteed provider cleanup.
 
+On OpenClaw 2026.12+, Zulip's `agentPrompt.questionInputMode: "buttons"`
+declaration enables `ask_user` in the conversation's tool catalog; without it,
+core only lets the agent ask in plain text (including for zform).
 Native single-choice questions use `channels.zulip.questions.widget: "zform" | "poll"`
 (also supported per account). The default remains `"zform"` pending actual web and
 mobile smoke; there is no `both` mode. Opt in with `"questions": { "widget": "poll" }`.
-Free-text and multi-select questions keep their existing presentation/text behavior,
+Free-text, multi-select and multi-question prompts keep their existing text behavior,
 and approvals are unchanged. Numeric/text/list fallback remains available.
 
 Polls are sent as `/poll` content with canonical-order numbered, single-line labels.

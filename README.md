@@ -49,12 +49,28 @@ delete failure can leave residue. This is not account-wide rate limiting.
 Legacy errors retain configured `errorText`; silent/cancelled turns remove the
 legacy placeholder. These behaviors do not imply guaranteed provider cleanup.
 
-Native questions support canonical single-choice desktop controls and constrained
-mobile numeric/text/list fallback. Controls are bound to account, sender and actual
-sent conversation, and intercepted before ordinary dispatch. Terminal replacement
-is sent before deleting the widget; failed deletion rolls back the replacement
-where possible. Bindings are bounded and in memory: expiry/restart do not guarantee
-visual cleanup or persistent recovery.
+On OpenClaw 2026.12+, Zulip's `agentPrompt.questionInputMode: "buttons"`
+declaration enables `ask_user` in the conversation's tool catalog; without it,
+core only lets the agent ask in plain text (including for zform).
+Native single-choice questions use `channels.zulip.questions.widget: "zform" | "poll"`
+(also supported per account). The default remains `"zform"` pending actual web and
+mobile smoke; there is no `both` mode. Opt in with `"questions": { "widget": "poll" }`.
+Free-text, multi-select and multi-question prompts keep their existing text behavior,
+and approvals are unchanged. Numeric/text/list fallback remains available.
+
+Polls are sent as `/poll` content with canonical-order numbered, single-line labels.
+Only positive votes on the original `canned,N` options from the bound authorized
+sender can answer; added options, unvotes and later votes cannot. Account, realm/bot,
+actual sent message/conversation and current inbound authorization are checked.
+The first accepted answer settles the Gateway question and edits its heading to
+`Answered: <option> by <name>`, retaining the poll message. After one hour, the local
+binding expires and the heading becomes `Expired: reply in text to answer`.
+Edit failures are logged without reversing settlement. Poll bindings are bounded
+and **in memory only**; restart loses vote bindings and can leave visual residue.
+
+Zform retains its existing terminal replacement-before-deletion lifecycle and
+optional recovery. Adding the `submessage` event type invalidates old queue
+registration fingerprints once. See [poll constraints and verification](docs/POLL_QUESTIONS.md).
 
 ## Installation
 
@@ -738,7 +754,8 @@ conversation topics, hashes and revision floors, never message content or creden
 They share a bounded 40-record budget across accounts (legacy hosts reserve 950
 of the 1000 plugin-state rows for ingress); records expire after 30 days.
 Pending approval controls are rebound from the public pending lists. Native
-questions are probed with a denied authorizer on supported hosts.
+zform questions are probed with a denied authorizer on supported hosts; poll
+bindings are not persisted or recovered in Phase 1.
 Resolved/unknown recovery states have generic
 inert labels because message content and terminal decision history are not stored.
 Interrupted per-turn drafts are deleted on startup; cards retain their message ids.

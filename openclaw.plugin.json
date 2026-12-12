@@ -221,7 +221,11 @@
               "eventQueue": {
                 "type": "object",
                 "properties": {
-                  "idleTimeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 604800 }
+                  "idleTimeoutSeconds": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 604800
+                  }
                 },
                 "additionalProperties": false
               },
@@ -783,6 +787,19 @@
                   }
                 },
                 "additionalProperties": false
+              },
+              "questions": {
+                "type": "object",
+                "properties": {
+                  "widget": {
+                    "type": "string",
+                    "enum": [
+                      "zform",
+                      "poll"
+                    ]
+                  }
+                },
+                "additionalProperties": false
               }
             }
           }
@@ -791,7 +808,11 @@
           "eventQueue": {
             "type": "object",
             "properties": {
-              "idleTimeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 604800 }
+              "idleTimeoutSeconds": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 604800
+              }
             },
             "additionalProperties": false
           },
@@ -1359,6 +1380,19 @@
                   "type": "string",
                   "minLength": 1
                 }
+              }
+            },
+            "additionalProperties": false
+          },
+          "questions": {
+            "type": "object",
+            "properties": {
+              "widget": {
+                "type": "string",
+                "enum": [
+                  "zform",
+                  "poll"
+                ]
               }
             },
             "additionalProperties": false

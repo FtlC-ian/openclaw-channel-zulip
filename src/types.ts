@@ -163,6 +163,7 @@ export type ZulipAccountConfig = {
   blockStreaming?: boolean;
   /** Opt-in task-progress draft; explicit progress mode takes precedence over thinkingPlaceholder. */
   streaming?: ChannelPreviewStreamingConfig;
+  questions?: { widget?: "zform" | "poll" };
   progressCard?: { enabled?: boolean; activeEmoji?: string };
   /** Merge streamed block replies before sending. */
   blockStreamingCoalesce?: BlockStreamingCoalesceConfig;

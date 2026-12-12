@@ -561,6 +561,39 @@ describe("sendMessageZulip media and presentation", () => {
     register.mockRestore();
   });
 
+  it.each(["zform", "poll"] as const)("keeps unsupported ask_user shapes on text fallback with %s selected", async (widget) => {
+    const questionId = "ask_0123456789abcdef0123456789abcdef";
+    const register = vi.spyOn(zulipQuestionZformStore, "register");
+    const originalAccountConfig = sendState.account.config;
+    sendState.account.config = { ...originalAccountConfig, questions: { widget } };
+    const prompts = [
+      "Select environments\n1. Staging\n2. Production\nReply with comma-separated option numbers or text, or your own answer.",
+      "1. Environment?\nStaging or Production\n2. Region?\nEast or West\nReply by number or question id. Use a declared option where choices are fixed.",
+      "What should we deploy?\nReply with your answer.",
+    ];
+    try {
+      for (const text of prompts) {
+        // Core omits presentation and optionValues for multi-select, multiple
+        // questions and free-text prompts; only its fallback text is delivered.
+        const sendsBefore = sendState.sendZulipPrivateMessage.mock.calls.length;
+        await runWithZulipQuestionDeliveryContext({
+          authorizedSenderId: "alice@example.test",
+          conversation: { kind: "dm", recipient: "alice@example.test" },
+        }, () => sendMessageZulip("user:alice@example.test", text, {
+          cfg: {}, channelData: { askUser: { questionId } },
+        }));
+        expect(sendState.sendZulipPrivateMessage.mock.calls.length - sendsBefore).toBe(1);
+        expect(sendState.sendZulipPrivateMessage).toHaveBeenLastCalledWith(
+          expect.anything(), expect.objectContaining({ content: text, widgetContent: undefined }),
+        );
+      }
+      expect(register).not.toHaveBeenCalled();
+    } finally {
+      sendState.account.config = originalAccountConfig;
+      register.mockRestore();
+    }
+  });
+
   it("keeps eligible ask_user payloads text-first when no authorized reply context exists", async () => {
     const questionId = "ask_0123456789abcdef0123456789abcdef";
     await sendMessageZulip("user:alice@example.test", "Choose one", {

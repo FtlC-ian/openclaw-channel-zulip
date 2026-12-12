@@ -10,6 +10,10 @@ import { zulipOnboardingAdapter } from "./onboarding.js";
 import { resolveZulipAccount } from "./zulip/accounts.js";
 
 describe("zulipPlugin", () => {
+  it("declares native question input so core offers ask_user on Zulip", () => {
+    expect(zulipPlugin.agentPrompt).toHaveProperty("questionInputMode", "buttons");
+  });
+
   describe("messaging", () => {
     it("preserves opaque session identities for routing fallback without inventing a stream", () => {
       const normalize = zulipPlugin.messaging!.normalizeTarget!;

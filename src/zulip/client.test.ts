@@ -68,6 +68,9 @@ describe("registerZulipQueue", () => {
     const fingerprint = fingerprintZulipQueueRegistration({ eventTypes: ["message", "reaction"], streams: ["a"] });
     expect(fingerprintZulipQueueRegistration({ eventTypes: ["reaction", "message"], streams: ["b"] })).toBe(fingerprint);
     expect(fingerprintZulipQueueRegistration({ eventTypes: ["message"] })).not.toBe(fingerprint);
+    const pollFingerprint = fingerprintZulipQueueRegistration({ eventTypes: ["message", "reaction", "submessage"] });
+    expect(pollFingerprint).not.toBe(fingerprint);
+    expect(fingerprintZulipQueueRegistration({ eventTypes: ["submessage", "reaction", "message"] })).toBe(pollFingerprint);
     expect(fingerprintZulipQueueRegistration({ eventTypes: ["message", "reaction"], idleTimeoutSeconds: 1 })).not.toBe(fingerprint);
   });
   it("does not narrow a single configured stream out of direct-message events", async () => {
@@ -103,6 +106,17 @@ describe("registerZulipQueue", () => {
       empty_topic_name: true,
     });
     expect(body.has("narrow")).toBe(false);
+  });
+
+  it("requests submessages without requiring a feature-level response or inventing a capability flag", async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(jsonResponse({ result: "success", queue_id: "old-server", last_event_id: 0 }));
+    const client = createZulipClient({ baseUrl: "https://zulip.example.test", email: "bot@example.test", apiKey: "secret", fetchImpl });
+    await expect(registerZulipQueue(client, { eventTypes: ["submessage", "message", "reaction"] }))
+      .resolves.toMatchObject({ queueId: "old-server" });
+    const body = new URLSearchParams(String(fetchImpl.mock.calls[0][1]?.body));
+    expect(body.get("event_types")).toBe('["message","reaction","submessage"]');
+    expect(JSON.parse(body.get("client_capabilities")!)).not.toHaveProperty("submessage");
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 
   it("requests the configured idle timeout and reports the server's effective value", async () => {

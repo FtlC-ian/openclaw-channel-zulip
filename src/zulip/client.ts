@@ -85,6 +85,9 @@ export type ZulipMessage = {
 };
 
 export type ZulipEvent = {
+  sender_id?: number;
+  msg_type?: string;
+  content?: string;
   op?: string;
   user_id?: number;
   message_id?: number;
@@ -350,10 +353,13 @@ export async function fetchZulipMe(client: ZulipClient): Promise<ZulipUser> {
   };
 }
 
-export async function fetchZulipUser(client: ZulipClient, userId: string): Promise<ZulipUser> {
+export async function fetchZulipUser(client: ZulipClient, userId: string, options?: { signal?: AbortSignal }): Promise<ZulipUser> {
   const payload = await client.request<
     ZulipApiResponse & { user?: { user_id: number; email?: string; full_name?: string; is_bot?: boolean; is_active?: boolean; bot_owner_id?: number | null } }
-  >(`/users/${validateZulipResourceId(userId, "userId")}`);
+  >(`/users/${validateZulipResourceId(userId, "userId")}`, options);
+  if (payload.result !== "success" && /(?:no such|not found|invalid user|does not exist|deactivated|deleted)/iu.test(payload.msg ?? "")) {
+    throw Object.assign(new Error(payload.msg), { status: 404 });
+  }
   assertSuccess(payload, "Zulip /users/{id} failed");
   const user = payload.user;
   return {

@@ -438,7 +438,7 @@ export async function sendMessageZulip(
     ? zulipQuestionZformStore.prepare({
         presentation: opts.presentation,
         channelData: opts.channelData,
-      })
+      }, account.config.questions?.widget)
     : undefined;
   const presentationWidget = questionPreparation
     ? undefined
@@ -446,10 +446,17 @@ export async function sendMessageZulip(
   const questionStreamId = questionPreparation && target.kind !== "user"
     ? await resolveZulipStreamId(client, target.stream)
     : undefined;
-  const widgetContent = questionPreparation?.widgetContent ?? presentationWidget ?? resolveZulipWidgetContent({
+  const widgetContent = questionPreparation?.pollContent ? undefined : questionPreparation?.widgetContent ?? presentationWidget ?? resolveZulipWidgetContent({
     presentation: undefined,
     channelData: opts.channelData,
   });
+  if (questionPreparation?.pollContent) {
+    if (message.trim()) {
+      if (target.kind === "user") await sendZulipPrivateMessage(client, { to: target.email, content: message });
+      else await sendZulipStreamMessage(client, { stream: target.stream, topic: target.topic, content: message });
+    }
+    message = questionPreparation.pollContent;
+  }
 
   if (!message && !widgetContent) {
     throw new Error("Zulip message is empty");
@@ -548,6 +555,7 @@ export async function sendMessageZulip(
       sourceText: message,
       client,
       logDebug: (detail) => logger.debug?.(detail),
+      logWarn: (detail) => logger.warn?.(detail),
     })) {
       logger.debug?.("zulip ask_user widget sent without native resolution binding", {
         accountId: account.accountId,

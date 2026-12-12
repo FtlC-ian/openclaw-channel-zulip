@@ -1,0 +1,222 @@
+# Phase 1 native poll questions
+
+## Structural constraints (before implementation)
+
+- Gateway `questionGatewayRuntime.resolveOption` owns question/session settlement;
+  channel bindings only select canonical values and authorize the original sender.
+- Existing zform lifecycle and optional durability remain unchanged. Poll bindings
+  are memory-only and must never enter zform recovery/deletion/replacement paths.
+- Zulip 13.4 creates polls from `/poll` content, not `widget_content`.
+  `zerver/lib/widget.py` strips an initial list marker from each option;
+  `web/src/poll_data.ts` assigns initial keys `canned,N` in input order and
+  suppresses duplicate labels. Display normalization must preserve that mapping.
+- `zerver/actions/submessage.py` sets the event envelope `sender_id` from the
+  authenticated API user. JSON content is untrusted and cannot supply identity.
+  Resolve envelope IDs through the existing user API before comparing identities.
+- A bound source message must still belong to the actual sent conversation;
+  terminal polls remain visible via author-only question submessages.
+- Queue registration fingerprints include sorted event types. Add submessage only
+  when at least one effective account opts into polls; only opted-in deployments
+  replace an old queue once. Ordered-prefix acknowledgement, ingress storage and
+  broker admission must not change.
+- Default remains zform. No approval, deployment, credential or version changes.
+
+Upstream references use the release tag `13.4` in
+https://github.com/zulip/zulip/tree/13.4 (files named above).
+
+## Implemented decisions
+
+On OpenClaw 2026.12+, `agentPrompt.questionInputMode: "buttons"` is required
+for core to offer `ask_user` on Zulip, for both zform and polls. Core reads this
+static inbound-channel capability, not a per-account hook. Widget selection
+remains per account. A narrow local extension of the pinned 2026.9.6 channel
+prompt type declares the newer field without changing SDK dependencies.
+Core's prompt builder omits native presentation and canonical `optionValues`
+for multi-select, multi-question and free-text prompts. They retain the core's
+readable text and typed-answer guidance; neither widget mode binds them.
+
+Review-cycle constraints: vote HTTP work must be abortable and bounded at 10 s;
+permanent missing records must not poison the queue prefix. The pinned 2026.9.6
+`resolveOption` API accepts neither a signal nor a timeout (and ignores extra
+fields). Settlement therefore needs a local abort/deadline race plus an
+authorizer that rejects late writes; an already-issued Gateway write cannot be
+cancelled by this SDK. Terminal edits must be detached and independently bounded.
+No SDK/dependency/config changes are permitted in this pass.
+
+- `questions.widget` is optional at channel/account scope. Absent configuration
+  selects zform in the production preparation method. No dual widget delivery.
+- Each poll option is prefixed `(N) ` after whitespace normalization. This prevents
+  Zulip's initial `-`/`*` stripping and duplicate-label suppression without changing
+  canonical values or indices, even if two presentation labels normalize equally.
+  Every Python `str.splitlines()` delimiter is normalized, including U+001C–001E
+  and U+0085, which JavaScript's `\s` does not cover. The heading uses the same rule.
+  Nonempty prompt text is delivered as an ordinary context message immediately
+  before the one native poll, never discarded or rendered as a second widget.
+- `readVote` translates only authenticated, source-checked poll events into an
+  opaque question control. The monitor passes it through the **same** live
+  stream, DM, pairing, group and command authorization path as zform, not a second
+  policy implementation. The source message is not treated as a fresh user turn;
+  stale votes produce no feedback messages or ordinary agent dispatch.
+- Local resolving/terminal state and the Gateway settlement API jointly enforce
+  first-wins. Typed fallback rechecks the poll lock after its awaited boundary.
+  Poll finalizers never enter the durable zform replacement/deletion branch.
+- Permanent lookup failures (4xx except 429, or an API error naming a missing
+  user/message) drop and acknowledge the event. Network, timeout, 429, 5xx and
+  other API errors remain unresolved in the ordered-prefix ledger. Vote lookups
+  share a 10-second deadline and the monitor abort signal. Poll settlement is
+  locally bounded at 10 seconds and rechecks cancellation before the SDK write;
+  see the pinned-SDK cancellation limitation above. A transient vote settlement
+  re-arms the binding, leaves the event unresolved, and edits the heading to
+  `Couldn't submit - tap again or reply in text`, with no new message.
+  Terminal edits are detached and independently bounded, and failures log at warn.
+  Expiry cannot win while resolution is in flight; already-terminal/denied
+  settlement results also edit the poll to their terminal heading.
+  If an in-flight vote or typed settlement fails after expiry, its failure path
+  marks the poll expired instead of advertising another tap. Expired polls release
+  numeric and exact-label text replies to ordinary inbound routing (with normal
+  message/policy gates), while later votes remain ignored. Answered/cancelled
+  duplicate controls remain stale. Zform behavior is unchanged: its terminal
+  replacement appends the Gateway status and does not add the poll-specific
+  invitation to reply in text.
+  Heading edits are serialized per poll, each with its own 10-second deadline;
+  an earlier retry edit must finish or abort before a later terminal edit starts.
+  The edit chain stays detached from settlement and ordered-prefix acknowledgement.
+  Poll votes do not consume
+  ingress journal capacity or claim reaction continuations. Poll recovery is
+  explicitly out of Phase 1 scope.
+
+### Supported API and older servers
+
+Zulip 13.4's OpenAPI `components.schemas.Event_types` explicitly says unsupported
+event types are ignored. `submessage` is already handled in the 2.1.0 release's
+`zerver/lib/events.py`; its `zerver/views/events_register.py` accepts a list of
+strings, and `zerver/lib/widget.py` already implements `/poll` and list stripping.
+No new `client_capabilities` flag, feature-level requirement, retry without the
+event type, or guessed version threshold is introduced. A server that does not
+emit the event cannot settle taps through this plugin; typed fallback and the
+zform default remain available. These are source/API findings, not live testing
+of every old server or client. Poll editing uses `POST /submessage` with
+`message_id`, `msg_type=widget`, and JSON `{type:"question", question:...}`; the
+13.4 validator permits question changes only by the original message author.
+
+The pinned OpenClaw 2026.9.6 `gateway-question` prompt builder only emits canonical
+`askUser.optionValues` for one non-secret, non-multi-select question with 2–4 unique
+values. Its question resolver independently rejects multi-select/secret records.
+The channel reuses this metadata contract, not a new multi-choice poll protocol.
+
+## Test-value gate (manual; skill unavailable)
+
+`skills_read(name="test-value-audit")` returned unavailable for this agent after
+skill search. The following is the explicit manual gate, not a claim that the
+installed skill ran. Test names below group generated cases by logical contract.
+
+| Contract / credible regression | Primary owner and overlap disposition | Fail/pass evidence |
+| --- | --- | --- |
+| Config/manifest selects one widget, leaves zform default; unsupported `both` accepted or generated schema stale | `config-schema.test.ts`, generated-manifest check; outbound monitor cases own actual selection, not another schema copy | Allowed/rejected channel+account parses and manifest equality; initial integration failed all seven poll cases when its harness configured the wrong account, corrected to exercise effective production config |
+| `/poll` wire content and canonical index/label mapping; widget_content sent accidentally, list stripping or dedup shifts choices | Actual `sendMessageZulip` → monitor poll cases own delivery body and exactly one question; `question-poll.test.ts` owns lossy-label normalization. Existing zform/send tests retain non-poll and multi-selection behavior | Integration asserts absence of widget_content and exact content; canonical-order duplicate/newline/list-marker fixture passes; initial seven wire-format failures recorded |
+| Authenticated identity, account/realm/bot/source isolation and current policy; payload impersonation or revoked permission answers | Real outbound-to-monitor poll matrix owns stream/DM/pairing/group/command policy. Store HTTP-boundary fixtures independently own forged content, wrong account/message/realm/bot, moved topic/stream and group-DM rejection | A temporary production bypass of inbound policy made all five revoked/disabled cases fail; restored implementation passes. Isolation fixtures assert no settlement or terminal edits, transport scope also no fetch |
+| Only `vote:1` on canned keys; added keys or toggles resolve | Store HTTP-boundary cases, not monitor duplication | Temporarily accepting user keys and arbitrary vote values failed user-key/unvote/zero/string cases; restored strict parser passes, and subsequent valid vote proves invalid inputs did not consume binding |
+| First-wins and typed fallback; concurrent taps or text cause double settlement | `question-poll.test.ts` concurrent votes/typed/mixed cases own local races; monitor duplicate events own end-to-end suppression. Text/list cases retain distinct parsing seams | Removing post-await poll resolving check failed concurrent typed case; restored code passes. Exact canonical option and Gateway question ID asserted; no second terminal edit |
+| In-place answer, expiry and external finalization; deleting a poll or accepting terminal votes | Store real-client HTTP seam owns permitted terminal writes, timer and no unexpected requests; monitor owns actual sender name and no replacements/deletes | Wrong expiry marker mutation failed timer case; restored exact marker passes. Terminal/expiry votes assert no resolution. Existing zform suite independently owns its deliberately different replacement lifecycle |
+| Edit failure does not reverse answer; silent API-error reply lost in logs | Real client request response fault, mock only transport and Gateway settlement | Initial API error test failed because direct request did not assert `result`; fixed to validate it. Settlement remains answered, one call, logged edit failure, no re-resolution |
+| Registration fingerprint and older response compatibility; reuse pre-poll queue or invent feature negotiation | Client request-body/fingerprint tests own wire contract; REAL-storage monitor case owns queue replacement and ordered prefix | Actual old fingerprint replaced once. API reply without feature-level accepted without a new flag. Removing unresolved-state guard failed real-storage prefix case; restored cursors exactly `[0,1,9]`, no ingress rows/dispatch |
+| #148 storage safety and zform/approval compatibility | Existing real SDK SQLite/broker tests and zform/approval suites remain primary; no copied storage or approval test implementation | Full suites retained, including live/resumed 100+200, 800-event checkpoint horizon, concurrent Full, shutdown and reaction admission tests; see implementation receipt for final command results |
+
+No new test-only production seam: `pollContent` is consumed by `send.ts`,
+`readVote` by `monitor.ts`, and terminal edits by actual settlement/finalization
+and the expiry timer. Existing public type names and zform preparation shape
+remain compatible. Searches covered preparation/register/intercept callers,
+configuration/type/schema/manifest references, and dynamic SDK imports. No SDK,
+broker, journal, checkpoint format or external harness change was needed.
+Transport doubles establish plugin handling, **not** Zulip server implementation.
+Gateway doubles establish canonical resolution requests, **not** real session
+resumption. Upstream source establishes protocol expectations; live web/mobile
+taps, visible terminal states and correct-session continuation remain parent-owned
+smoke gates before any default flip. No deployment/install is implied.
+
+### Review cycle 1 test-value ledger
+
+The audit skill remains unavailable (explicit search/read attempted again).
+This manual ledger supplements, rather than duplicates, the primary owners above.
+
+| Contract / credible regression | Primary owner / overlap disposition | Red evidence against 1cf0e15 and green evidence |
+| --- | --- | --- |
+| Context is not lost in multi-block presentation; exactly one poll | Existing real outbound-to-monitor matrix expanded to inspect both ordered HTTP message bodies; not another send mock | Seven poll policy fixtures failed with one message instead of two; pass after send fix |
+| Permanent missing lookup does not poison prefix, transient failures retry | Existing REAL-storage monitor prefix case parameterized for network/404/API-user-gone/timeout/shutdown; real checkpoint cursor is the observable, no new storage seam | 404 and API-user-gone red: `[0,1,9]` instead of `[0,9]`; green drops without settlement/ingress. Transient/deadline green `[0,1,9]` |
+| Stalled HTTP cannot prevent timeout or monitor shutdown | Same REAL-storage prefix case owns timeout/cancellation with a never-resolving request; store classification table independently owns actual HTTP 429/503/API error mapping | Red monitor timeout/shutdown exceeded the pump deadline; green signal aborted, timeout retry retains prefix, shutdown checkpoint remains 1 |
+| Expiry cannot invalidate an in-flight answer | Store fake-clock race starts settlement 5 s before expiry; distinct from normal expiry fixture | Red unexpected Expired edit; green no expiry edit, accepted answer visible |
+| Already-terminal and denied results remain visible; retry failure re-arms | Store settlement-result fixtures own actual edit requests, subsequent successful tap and no replacement endpoint | Red missing terminal edits and swallowed vote exception; green exact terminal/retry headings and subsequent answer |
+| Python splitlines cannot shift canned indices | Store wire → Zulip 13.4-equivalent splitlines/marker parser → emitted canned vote → canonical Gateway choice; stronger than checking only a normalization helper | Red heading truncated to `/poll Heading `; green exactly two options, second canned key settles Production |
+| No opt-in preserves pre-poll fingerprint; current or another opted-in account replaces it | Monitor saved-checkpoint boundary, plus existing independent client fingerprint tests | Red no-opt-in registered fresh queue instead of resuming; green none resumes, current/other replace once |
+| Settlement and detached edit cannot hold ack/shutdown | Store stalled Gateway/HTTP fixtures own deadline, cancellation, late-authorizer denial and answered result without waiting for edit; not a claim of SDK network cancellation | Red stalled edit yielded undefined instead of answered; green detached result, 10 s settlement/shutdown reject, late authorizer false |
+
+Red log: task scratch `zulip149-round1-red.log` (18 failures / 16 passes;
+unchanged production at 1cf0e15, new tests only). Final full-suite/build logs:
+`zulip149-round1-full.log`, `zulip149-round1-build.log`. No test-only production
+seam was introduced: optional fetch signal is used by `readVote`, monitor abort
+and vote provenance feed `intercept`, warn logger comes from outbound runtime,
+and deadline helper is private with lookup/settlement/edit production callers.
+Existing fetch callers remain compatible; searches included all fetch/register/
+intercept/prepare calls and SDK declarations/implementation. Doubles prove local
+handling, not actual Zulip cancellation or Gateway session continuation. SDK
+already-issued writes are not cancellable; live smoke and independent review
+remain required. Memory-only bindings remain explicitly accepted for Phase 1.
+
+Cycle 1 final verification: 42 Vitest files / 1,232 tests passed, all 15 default
+Node script tests passed; build/TypeScript, manifest consistency, 36 SDK exports
+and `git diff --check` passed. All commands used the existing unchanged
+`node_modules` and `TMPDIR=/Volumes/WorkingSpace/openclaw/tmp`; no install, push,
+PR, external comment or global configuration change. Default zform and approval
+code/configuration are untouched.
+
+### Final fix cycle: expiry, text routing and edit ordering
+
+Structural constraints above remain unchanged: memory-only poll lifecycle,
+canonical Gateway settlement, existing monitor policy gates, detached/bounded
+edits, and zform durability/replacement behavior. No monitor production change
+is needed: both its control classification and interception now exclude expired
+poll text, so ordinary dispatch remains the owner of expired typed answers.
+
+`skills_read(name="test-value-audit")` was attempted again and is unavailable.
+Manual test-value gate:
+
+| Contract / credible regression | Primary owner and overlap disposition | Red evidence at ddb87ff (new tests only) |
+| --- | --- | --- |
+| Failed settlement crossing expiry cannot strand retry guidance | Store fake-clock vote/typed cases exercise both public entry paths and actual edit HTTP requests; existing accepted-in-flight case retains the opposite outcome | Both cases received `Couldn't submit - tap again or reply in text`, expected `Expired: reply in text to answer` |
+| Expired numbers/labels reach the agent; votes remain ignored and answered duplicates stay stale | Monitor cases own actual ordinary dispatch; store cases independently own timer/external expiry classification, ignored votes and duplicate semantics. Updated prior stale-expiry assertion rather than retaining contradictory coverage | Two monitor cases: buildContext expected 1 call, received 0; three store cases still recognized expired replies |
+| A slow retry edit cannot overwrite Answered; stalled edit cannot hold settlement/next edit forever | Real-client transport completion/abort fault injection owns final displayed heading; existing stalled-terminal test still owns ack-independent completion | Completion case ended at `Couldn't submit...` instead of `Answered: Production by Alice`; timeout case already passed baseline and retains bounded-recovery coverage |
+
+Red log `/Volumes/WorkingSpace/openclaw/tmp/zulip149-final-red.log`: 8 failed,
+1 passed, 341 skipped. Focused green: 3 files / 412 tests. Final verification:
+42 Vitest files / 1,243 tests passed, all 15 Node script tests passed;
+build/TypeScript, manifest consistency, 36 SDK exports and `git diff --check`
+passed. Logs: `zulip149-final-focused.log`, `zulip149-final-full.log` and
+`zulip149-final-build.log` under `/Volumes/WorkingSpace/openclaw/tmp`.
+All verification used existing dependencies and that directory as `TMPDIR`;
+no install, push, external comment or configuration change. No new public or
+test-only seam: added lifecycle/edit helpers are private, called by production
+timer/finalizer/settlement/classification paths. Caller checks cover monitor
+`recognizes`/`intercept`/`readVote`, send registration, durable recovery and zform
+terminal copy. Transport fault injection proves local ordering and cancellation,
+not a server-side guarantee for requests already accepted before an HTTP abort.
+Live Zulip/Gateway smoke remains a parent-owned gate; no install or deployment.
+
+### Verification receipt (implementation)
+
+- Focused: seven files, 513 tests passed (poll, zform, monitor, schema, client,
+  send and checkpoint). Full `npm test`: 42 Vitest files / 1,212 tests and all
+  15 default Node script tests passed. Build/TypeScript, generated manifest,
+  SDK named exports and `git diff --check` passed. SDK audit: 36 specifiers on
+  the pinned 2026.9.6 tree. Pack dry-run includes this document; version unchanged.
+- Optional `test:hosts` was additionally attempted using the existing offline
+  `/Volumes/WorkingSpace/openclaw/tmp/z18-hosts` fixtures: two pass, three fail.
+  The **unchanged base `6430bae1cefef52e44e2935479be6bc12e06de0c`**, independently
+  archived/built with copied compatible dependencies, reproduces the same matrix:
+  2026.9.6 cannot resolve `@openclaw/ai/internal/shared`; 2026.10.3 lacks fixture
+  dependencies including `semver`, `typebox`, `tslog`; 2026.10.5-beta.4's AI
+  fixture does not export `inspectTlsCertificateError`. Both 10.1 beta fixtures
+  pass. This optional matrix is **not green**; no fixture/dependency repair,
+  install, policy override, or production change was made to hide those failures.
+  A maintainer must provide complete compatible offline fixtures to close it.
+- Logs and the exact frozen implementation SHA are recorded in the external
+  handoff receipt `zulip149-implementation-receipt.md` in the task scratch root.

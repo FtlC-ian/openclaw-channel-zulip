@@ -36,7 +36,7 @@ import {
 } from "openclaw/plugin-sdk/channel-outbound";
 import { resolvePreferredOpenClawTmpDir } from "openclaw/plugin-sdk/temp-path";
 import { getZulipRuntime } from "../runtime.js";
-import { resolveZulipAccount, resolveZulipRuntimeAccount } from "./accounts.js";
+import { listZulipAccountIds, resolveZulipAccount, resolveZulipRuntimeAccount } from "./accounts.js";
 import {
   createZulipClient,
   fetchZulipMe,
@@ -847,6 +847,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
     message: ZulipMessage,
     options: {
       skipRecentDedupe?: boolean;
+      questionVote?: boolean;
       streamDecision?: InboundStreamDecision;
       replay?: boolean;
       acceptInbound?: () => Promise<InboundAdmission>;
@@ -947,6 +948,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
       accountId: messageAccount.accountId,
       conversation: questionConversation,
       senderId: senderIdentity,
+      senderName,
       text: rawText,
       html: message.content ?? "",
       expectedBotMention: botUsername,
@@ -1132,9 +1134,11 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
       message: questionMessage,
       cfg,
       logDebug: logVerboseMessage,
+      abortSignal: opts.abortSignal,
+      questionVote: options.questionVote,
     });
     if (questionControl.recognized) {
-      if (questionControl.status !== "answered") {
+      if (questionControl.status !== "answered" && !options.questionVote) {
         try {
           await sendMessageZulip(
             isDM ? `user:${dmTargetIdentity}` : `stream:${streamId}:${topic}`,
@@ -1149,7 +1153,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
       return;
     }
 
-    if (!passesMessageGates) return;
+    if (options.questionVote || !passesMessageGates) return;
     const uploadUrls = extractZulipUploadUrls(message.content ?? "", baseUrl);
     const mediaPaths: string[] = [];
     const mediaTypes: string[] = [];
@@ -2275,7 +2279,9 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
     throw new Error("reactionTriggers requires durable ingress and atomic plugin state updates");
   }
   const registration = {
-    eventTypes: ["message", "reaction"],
+    eventTypes: ["message", "reaction", ...(account.config.questions?.widget === "poll" ||
+      listZulipAccountIds(cfg).some(id => resolveZulipAccount({ cfg, accountId: id }).config.questions?.widget === "poll")
+      ? ["submessage"] : [])],
     streams: registrationStreams,
     idleTimeoutSeconds: account.config.eventQueue?.idleTimeoutSeconds,
   };
@@ -2934,6 +2940,22 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
             const validEventId = item.eventId;
 
             let inboundEventMessage = event.type === "message" ? event.message : undefined;
+            if (event.type === "submessage") {
+              try {
+                const voteMessage = await zulipQuestionZformStore.readVote({ event,
+                  accountId: account.accountId, client, botUserId: String(botUserId), abortSignal: opts.abortSignal });
+                if (voteMessage) {
+                  const outcome = await handleMessage(voteMessage, { skipRecentDedupe: true, questionVote: true });
+                  if (outcome === RETRYABLE_STREAM_POLICY) {
+                    batchDeferred = true;
+                    break;
+                  }
+                }
+              } catch (error) {
+                batchDeferred = true;
+                throw error;
+              }
+            }
             if (event.type === "reaction") {
               try {
                 await zulipApprovalReactions.react({

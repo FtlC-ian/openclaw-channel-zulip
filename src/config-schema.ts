@@ -261,6 +261,7 @@ const ZulipAccountSchemaBase = z
     textChunkLimit: z.number().int().positive().optional(),
     chunkMode: z.enum(["length", "newline"]).optional(),
     streaming: ChannelStreamingSchema.optional(),
+    questions: z.object({ widget: z.enum(["zform", "poll"]).optional() }).strict().optional(),
     progressCard: z.object({ enabled: z.boolean().optional(), activeEmoji: z.string().regex(/^[a-zA-Z0-9_-]+$(?![\s\S])/, "Use a simple Zulip emoji name without colons").optional() }).strict().optional(),
     blockStreaming: z.boolean().optional(),
     blockStreamingCoalesce: BlockStreamingCoalesceSchema.optional(),

@@ -27,6 +27,17 @@ const loadPackagedChannelSchema = (): JsonSchema => {
 };
 
 describe("Zulip lifecycle reaction config", () => {
+  it("permits exactly one native question widget at top-level and account scope, without changing the default", () => {
+    const parse = zulipChannelConfigSchema.runtime.safeParse;
+    for (const widget of ["zform", "poll"]) {
+      expect(parse({ questions: { widget }, accounts: { work: { questions: { widget } } } }).success).toBe(true);
+    }
+    for (const widget of ["both", "multi", false, ["zform", "poll"]]) {
+      expect(parse({ questions: { widget } }).success).toBe(false);
+      expect(parse({ accounts: { work: { questions: { widget } } } }).success).toBe(false);
+    }
+    expect(parse({}).success).toBe(true);
+  });
   it("validates the per-account queue timeout and exposes the same packaged schema", () => {
     const parse = zulipChannelConfigSchema.runtime.safeParse;
     for (const idleTimeoutSeconds of [1, 43200, 604800]) {
@@ -71,6 +82,8 @@ describe("Zulip lifecycle reaction config", () => {
   it("validates plain progress-card emoji names in top-level, account and packaged schemas", () => {
     const runtime = zulipChannelConfigSchema.schema as JsonSchema;
     const manifest = loadPackagedChannelSchema();
+    expect(manifest.properties?.questions).toEqual(runtime.properties?.questions);
+    expect(manifest.$defs?.zulipAccount.properties?.questions).toEqual(runtime.properties?.questions);
     expect(manifest.properties?.progressCard).toEqual(runtime.properties?.progressCard);
     expect(manifest.$defs?.zulipAccount.properties?.progressCard).toEqual(runtime.properties?.progressCard);
     const pattern = (manifest.properties?.progressCard?.properties?.activeEmoji as { pattern: string }).pattern;

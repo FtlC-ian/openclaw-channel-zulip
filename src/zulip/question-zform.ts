@@ -38,7 +38,7 @@ type ZulipQuestionBinding = {
   expiresAt: number;
   terminal: boolean;
   resolving: boolean;
-  poll?: { client: ZulipClient; logDebug?: (message: string) => void };
+  poll?: { client: ZulipClient; logWarn?: (message: string) => void };
   restored?: boolean;
   durable?: DurableRecord;
   durableReady?: Promise<void>;
@@ -214,7 +214,34 @@ function resolveHeading(presentation: MessagePresentation | undefined): string {
 }
 
 function pollLine(value: string): string {
-  return value.replace(/\s+/gu, " ").trim();
+  return value.replace(/[\s\x1c-\x1e\x85]+/gu, " ").trim();
+}
+
+async function boundedPollOperation<T>(signal: AbortSignal | undefined, operation: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const controller = new AbortController();
+  const abort = () => controller.abort(signal?.reason);
+  signal?.addEventListener("abort", abort, { once: true });
+  if (signal?.aborted) abort();
+  const timer = setTimeout(() => controller.abort(new DOMException("Poll operation timed out", "TimeoutError")), 10_000);
+  timer.unref?.();
+  let onAbort!: () => void;
+  try {
+    controller.signal.throwIfAborted();
+    return await Promise.race([operation(controller.signal), new Promise<never>((_resolve, reject) => {
+      onAbort = () => reject(controller.signal.reason);
+      controller.signal.addEventListener("abort", onAbort, { once: true });
+      if (controller.signal.aborted) onAbort();
+    })]);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", abort);
+    if (onAbort) controller.signal.removeEventListener("abort", onAbort);
+  }
+}
+
+function permanentVoteLookupFailure(error: unknown): boolean {
+  const status = (error as { status?: number })?.status;
+  return typeof status === "number" && status >= 400 && status < 500 && status !== 429;
 }
 
 function pollOption(value: string, index: number): string {
@@ -478,6 +505,7 @@ export class ZulipQuestionZformStore {
     client: ZulipClient;
     logDebug?: (message: string) => void;
     restoredRecord?: DurableRecord;
+    logWarn?: (message: string) => void;
   }): boolean {
     const accountId = params.accountId.trim();
     const senderId = normalizeIdentity(params.authorizedSenderId);
@@ -509,12 +537,12 @@ export class ZulipQuestionZformStore {
       terminal: false,
       resolving: false,
       restored: Boolean(params.restoredRecord),
-      ...(params.preparation.pollContent ? { poll: { client: params.client, logDebug: params.logDebug } } : {}),
+      ...(params.preparation.pollContent ? { poll: { client: params.client, logWarn: params.logWarn } } : {}),
     };
     this.bindings.set(binding.nonce, binding);
     if (!binding.poll) binding.durableReady = durableBindings.claim(`question:${accountId}:${binding.nonce}`, { kind: "question", accountId, scope: bindingScope(params.client), messageId: sourceMessageId, id: binding.questionId, nonce: binding.nonce, conversation: binding.conversation, senderHash: params.restoredRecord?.senderHash ?? bindingHash(senderId), optionHashes: params.restoredRecord?.optionHashes ?? binding.optionValues.map(value => bindingHash(value.trim().toLowerCase())), expiresAt: binding.expiresAt }, params.restoredRecord?.generation).then(record => { binding.durable = record; });
     binding.cleanupTimer = setTimeout(() => {
-      if (binding.terminal) return;
+      if (binding.terminal || binding.resolving) return;
       this.markTerminal(binding);
       void this.updatePoll(binding, "Expired: reply in text to answer");
     }, Math.max(0, binding.expiresAt - Date.now()));
@@ -527,7 +555,7 @@ export class ZulipQuestionZformStore {
           if (binding.poll) {
             if (binding.terminal || binding.resolving) return;
             this.markTerminal(binding);
-            await this.updatePoll(binding, /^(?:expired|timed out)\b/iu.test(statusLine)
+            void this.updatePoll(binding, /^(?:expired|timed out)\b/iu.test(statusLine)
               ? "Expired: reply in text to answer" : statusLine);
             return;
           }
@@ -589,7 +617,7 @@ export class ZulipQuestionZformStore {
     ));
   }
 
-  async readVote(params: { event: ZulipEvent; accountId: string; client: ZulipClient; botUserId: string }): Promise<ZulipMessage | undefined> {
+  async readVote(params: { event: ZulipEvent; accountId: string; client: ZulipClient; botUserId: string; abortSignal?: AbortSignal }): Promise<ZulipMessage | undefined> {
     const { event } = params;
     if (event.type !== "submessage" || event.msg_type !== "widget" ||
         !Number.isSafeInteger(event.sender_id) || event.sender_id! <= 0 ||
@@ -605,24 +633,34 @@ export class ZulipQuestionZformStore {
     if (vote.type !== "vote" || vote.vote !== 1 || typeof vote.key !== "string") return;
     const match = /^canned,([0-3])$/u.exec(vote.key);
     if (!match || !binding.optionValues[Number(match[1])]) return;
-    const user = await fetchZulipUser(params.client, String(event.sender_id));
-    if (user.is_bot || user.is_active === false ||
-        normalizeIdentity(user.email || user.id) !== binding.authorizedSenderId) return;
-    const response = await params.client.request<{ result: string; message?: ZulipMessage }>(
-      `/messages/${event.message_id}?allow_empty_topic_name=true`,
-    );
-    const message = response.message;
-    if (response.result !== "success" || !message || String(message.id) !== binding.sourceMessageId ||
-        String(message.sender_id) !== params.botUserId) return;
-    const conversation: ZulipQuestionConversation | undefined = message.type === "stream"
-      ? { kind: "stream", stream: String(message.stream_id), topic: message.subject ?? "" }
-      : message.type === "private" && Array.isArray(message.display_recipient) &&
-          message.display_recipient.length === 2 && message.display_recipient.some(recipient => String(recipient.id) === user.id)
-        ? { kind: "dm", recipient: user.email || user.id } : undefined;
-    if (!conversation || !conversationsMatch(binding.conversation, conversation)) return;
-    return { ...message, sender_id: user.id, sender_email: user.email,
-      sender_full_name: user.full_name,
-      content: buildControlToken(binding.nonce, Number(match[1])) };
+    try {
+      return await boundedPollOperation(params.abortSignal, async signal => {
+        const user = await fetchZulipUser(params.client, String(event.sender_id), { signal });
+        if (user.is_bot || user.is_active === false ||
+            normalizeIdentity(user.email || user.id) !== binding.authorizedSenderId) return;
+        const response = await params.client.request<{ result: string; msg?: string; message?: ZulipMessage }>(
+          `/messages/${event.message_id}?allow_empty_topic_name=true`, { signal },
+        );
+        if (response.result !== "success") {
+          if (/(?:no such|not found|invalid message|does not exist|deleted)/iu.test(response.msg ?? "")) return;
+          throw new Error(response.msg || "Poll source lookup failed");
+        }
+        const message = response.message;
+        if (!message || String(message.id) !== binding.sourceMessageId || String(message.sender_id) !== params.botUserId) return;
+        const conversation: ZulipQuestionConversation | undefined = message.type === "stream"
+          ? { kind: "stream", stream: String(message.stream_id), topic: message.subject ?? "" }
+          : message.type === "private" && Array.isArray(message.display_recipient) &&
+              message.display_recipient.length === 2 && message.display_recipient.some(recipient => String(recipient.id) === user.id)
+            ? { kind: "dm", recipient: user.email || user.id } : undefined;
+        if (!conversation || !conversationsMatch(binding.conversation, conversation)) return;
+        return { ...message, sender_id: user.id, sender_email: user.email,
+          sender_full_name: user.full_name,
+          content: buildControlToken(binding.nonce, Number(match[1])) };
+      });
+    } catch (error) {
+      if (permanentVoteLookupFailure(error)) return;
+      throw error;
+    }
   }
 
   private async updatePoll(binding: ZulipQuestionBinding, question: string): Promise<void> {
@@ -630,10 +668,10 @@ export class ZulipQuestionZformStore {
     try {
       const body = new URLSearchParams({ message_id: binding.sourceMessageId, msg_type: "widget",
         content: JSON.stringify({ type: "question", question: pollLine(question) }) });
-      const response = await binding.poll.client.request<{ result: string; msg?: string }>("/submessage", { method: "POST", body });
+      const response = await boundedPollOperation(undefined, signal => binding.poll!.client.request<{ result: string; msg?: string }>("/submessage", { method: "POST", body, signal }));
       if (response.result !== "success") throw new Error(response.msg || "Poll question edit failed");
     } catch (error) {
-      binding.poll.logDebug?.(`zulip: unable to edit poll question ${binding.sourceMessageId}: ${String(error)}`);
+      binding.poll.logWarn?.(`zulip: unable to edit poll question ${binding.sourceMessageId}: ${String(error)}`);
     }
   }
 
@@ -650,6 +688,8 @@ export class ZulipQuestionZformStore {
     cfg: OpenClawConfig;
     gatewayUrl?: string;
     logDebug?: (message: string) => void;
+    abortSignal?: AbortSignal;
+    questionVote?: boolean;
   }): Promise<ZulipQuestionControlResult> {
     const parsed = parseControlToken(
       params.message.text,
@@ -685,31 +725,38 @@ export class ZulipQuestionZformStore {
     }
     binding.resolving = true;
     try {
-      const result = await questionGatewayRuntime.resolveOption({
+      const resolve = (signal?: AbortSignal) => questionGatewayRuntime.resolveOption({
         cfg: params.cfg,
         questionId: binding.questionId,
-        ...(binding.restored ? { optionIndex: parsed.optionIndex } : { optionValue }),
-        authorize: async () => !binding.terminal && (!binding.durable || await durableBindings.current(`question:${binding.accountId}:${binding.nonce}`, binding.durable)),
+        ...(binding.restored ? { optionIndex: parsed.optionIndex! } : { optionValue }),
+        authorize: async () => !signal?.aborted && !binding.terminal && (!binding.durable || await durableBindings.current(`question:${binding.accountId}:${binding.nonce}`, binding.durable)),
         senderId: params.message.senderId,
         gatewayUrl: params.gatewayUrl,
         clientDisplayName: `Zulip question (${params.message.senderId})`,
       });
+      const result = await (binding.poll ? boundedPollOperation(params.abortSignal, resolve) : resolve());
       if (result.status === "already-terminal") {
         this.markTerminal(binding);
+        void this.updatePoll(binding, "That question is no longer active.");
         return { recognized: true, status: "stale", feedback: "That question is no longer active." };
       }
       if (result.status !== "answered" || (!binding.restored && result.optionValue !== optionValue)) {
         this.markTerminal(binding);
+        void this.updatePoll(binding, "That question answer was not accepted.");
         return { recognized: true, status: "rejected", feedback: "That question answer was not accepted." };
       }
       this.markTerminal(binding);
-      await this.updatePoll(binding, `Answered: ${optionValue} by ${params.message.senderName || params.message.senderId}`);
+      void this.updatePoll(binding, `Answered: ${optionValue} by ${params.message.senderName || params.message.senderId}`);
       return { recognized: true, status: "answered", optionValue: result.optionValue };
     } catch (error) {
       if (!binding.terminal) {
         binding.resolving = false;
       }
       params.logDebug?.(`zulip: ask_user option resolution failed: ${String(error)}`);
+      if (binding.poll) {
+        void this.updatePoll(binding, "Couldn't submit - tap again or reply in text");
+        if (params.questionVote) throw error;
+      }
       return { recognized: true, status: "rejected", feedback: "That question answer could not be submitted." };
     }
   }
@@ -719,6 +766,7 @@ export class ZulipQuestionZformStore {
     cfg: OpenClawConfig;
     gatewayUrl?: string;
     logDebug?: (message: string) => void;
+    abortSignal?: AbortSignal;
   }): Promise<ZulipQuestionControlResult> {
     const selection = parseFallbackSelection({
       text: params.message.text,
@@ -783,31 +831,35 @@ export class ZulipQuestionZformStore {
     }
     binding.resolving = true;
     try {
-      const result = await questionGatewayRuntime.resolveOption({
+      const resolve = (signal?: AbortSignal) => questionGatewayRuntime.resolveOption({
         cfg: params.cfg,
         questionId: binding.questionId,
         ...(binding.restored ? { optionIndex: binding.optionValues.indexOf(optionValue) } : { optionValue }),
-        authorize: async () => !binding.terminal && (!binding.durable || await durableBindings.current(`question:${binding.accountId}:${binding.nonce}`, binding.durable)),
+        authorize: async () => !signal?.aborted && !binding.terminal && (!binding.durable || await durableBindings.current(`question:${binding.accountId}:${binding.nonce}`, binding.durable)),
         senderId: params.message.senderId,
         gatewayUrl: params.gatewayUrl,
         clientDisplayName: `Zulip question (${params.message.senderId})`,
       });
+      const result = await (binding.poll ? boundedPollOperation(params.abortSignal, resolve) : resolve());
       if (result.status === "already-terminal") {
         this.markTerminal(binding);
+        void this.updatePoll(binding, "That question is no longer active.");
         return { recognized: true, status: "stale", feedback: "That question is no longer active." };
       }
       if (result.status !== "answered" || (!binding.restored && result.optionValue !== optionValue)) {
         this.markTerminal(binding);
+        void this.updatePoll(binding, "That question answer was not accepted.");
         return { recognized: true, status: "rejected", feedback: "That question answer was not accepted." };
       }
       this.markTerminal(binding);
-      await this.updatePoll(binding, `Answered: ${optionValue} by ${params.message.senderName || params.message.senderId}`);
+      void this.updatePoll(binding, `Answered: ${optionValue} by ${params.message.senderName || params.message.senderId}`);
       return { recognized: true, status: "answered", optionValue: result.optionValue };
     } catch (error) {
       if (!binding.terminal) {
         binding.resolving = false;
       }
       params.logDebug?.(`zulip: ask_user fallback resolution failed: ${String(error)}`);
+      if (binding.poll) void this.updatePoll(binding, "Couldn't submit - tap again or reply in text");
       return { recognized: true, status: "rejected", feedback: "That question answer could not be submitted." };
     }
   }
@@ -821,7 +873,7 @@ export class ZulipQuestionZformStore {
   private pruneForRegistration(): void {
     const now = Date.now();
     for (const binding of [...this.bindings.values()]) {
-      if (binding.expiresAt <= now) {
+      if (binding.expiresAt <= now && !binding.resolving) {
         this.deleteBinding(binding);
       }
     }

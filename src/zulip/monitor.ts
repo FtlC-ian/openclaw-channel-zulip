@@ -36,7 +36,7 @@ import {
 } from "openclaw/plugin-sdk/channel-outbound";
 import { resolvePreferredOpenClawTmpDir } from "openclaw/plugin-sdk/temp-path";
 import { getZulipRuntime } from "../runtime.js";
-import { resolveZulipAccount, resolveZulipRuntimeAccount } from "./accounts.js";
+import { listZulipAccountIds, resolveZulipAccount, resolveZulipRuntimeAccount } from "./accounts.js";
 import {
   createZulipClient,
   fetchZulipMe,
@@ -1134,6 +1134,8 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
       message: questionMessage,
       cfg,
       logDebug: logVerboseMessage,
+      abortSignal: opts.abortSignal,
+      questionVote: options.questionVote,
     });
     if (questionControl.recognized) {
       if (questionControl.status !== "answered" && !options.questionVote) {
@@ -2277,7 +2279,9 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
     throw new Error("reactionTriggers requires durable ingress and atomic plugin state updates");
   }
   const registration = {
-    eventTypes: ["message", "reaction", "submessage"],
+    eventTypes: ["message", "reaction", ...(account.config.questions?.widget === "poll" ||
+      listZulipAccountIds(cfg).some(id => resolveZulipAccount({ cfg, accountId: id }).config.questions?.widget === "poll")
+      ? ["submessage"] : [])],
     streams: registrationStreams,
     idleTimeoutSeconds: account.config.eventQueue?.idleTimeoutSeconds,
   };
@@ -2939,7 +2943,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
             if (event.type === "submessage") {
               try {
                 const voteMessage = await zulipQuestionZformStore.readVote({ event,
-                  accountId: account.accountId, client, botUserId: String(botUserId) });
+                  accountId: account.accountId, client, botUserId: String(botUserId), abortSignal: opts.abortSignal });
                 if (voteMessage) {
                   const outcome = await handleMessage(voteMessage, { skipRecentDedupe: true, questionVote: true });
                   if (outcome === RETRYABLE_STREAM_POLICY) {

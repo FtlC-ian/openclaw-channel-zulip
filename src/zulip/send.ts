@@ -450,7 +450,13 @@ export async function sendMessageZulip(
     presentation: undefined,
     channelData: opts.channelData,
   });
-  if (questionPreparation?.pollContent) message = questionPreparation.pollContent;
+  if (questionPreparation?.pollContent) {
+    if (message.trim()) {
+      if (target.kind === "user") await sendZulipPrivateMessage(client, { to: target.email, content: message });
+      else await sendZulipStreamMessage(client, { stream: target.stream, topic: target.topic, content: message });
+    }
+    message = questionPreparation.pollContent;
+  }
 
   if (!message && !widgetContent) {
     throw new Error("Zulip message is empty");
@@ -549,6 +555,7 @@ export async function sendMessageZulip(
       sourceText: message,
       client,
       logDebug: (detail) => logger.debug?.(detail),
+      logWarn: (detail) => logger.warn?.(detail),
     })) {
       logger.debug?.("zulip ask_user widget sent without native resolution binding", {
         accountId: account.accountId,

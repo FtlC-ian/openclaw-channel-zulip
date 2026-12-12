@@ -59,7 +59,7 @@ afterEach(() => { store.clear(); vi.useRealTimers(); vi.restoreAllMocks(); });
 function register() {
   const preparation = store.prepare(payload(), "poll")!;
   expect(store.register({ preparation, accountId: "default", conversation, authorizedSenderId: "alice@example.test",
-    sourceMessageId: "9001", sourceText: preparation.pollContent!, client, logDebug: log })).toBe(true);
+    sourceMessageId: "9001", sourceText: preparation.pollContent!, client, logWarn: log })).toBe(true);
   return preparation;
 }
 const event = (overrides: Partial<ZulipEvent> = {}): ZulipEvent => ({ id: 1, type: "submessage", msg_type: "widget",
@@ -67,11 +67,112 @@ const event = (overrides: Partial<ZulipEvent> = {}): ZulipEvent => ({ id: 1, typ
 async function answer(vote = event(), accountId = "default") {
   const message = await store.readVote({ event: vote, accountId, client, botUserId: "999" });
   if (!message) return;
-  return store.intercept({ cfg: {}, message: { accountId, conversation, senderId: message.sender_email!,
+  return store.intercept({ cfg: {}, questionVote: true, message: { accountId, conversation, senderId: message.sender_email!,
     senderName: message.sender_full_name!, text: message.content! } });
 }
 
 describe("native poll question bindings", () => {
+  it("preserves canned indices at Zulip 13.4's Python splitlines wire boundary", async () => {
+    const delimiters = "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029";
+    const input = payload([`First${delimiters}choice`, "Second"]);
+    input.presentation.title = `Heading${delimiters}here`;
+    const preparation = store.prepare(input, "poll")!;
+    // zerver/lib/widget.py: splitlines(), then strip initial option list markers.
+    const lines = preparation.pollContent!.split(/\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]/u);
+    const options = lines.slice(1).map(line => line.replace(/^[-*]\s*/u, "").trim()).filter(Boolean);
+    expect(lines[0]).toBe("/poll Heading here");
+    expect(options).toEqual(["(1) First choice", "(2) Second"]);
+    store.register({ preparation, accountId: "default", conversation, authorizedSenderId: identity.email,
+      sourceMessageId: "9001", sourceText: preparation.pollContent!, client });
+    expect(await answer(event({ content: JSON.stringify({ type: "vote", key: `canned,${options.indexOf("(2) Second")}`, vote: 1 }) })))
+      .toMatchObject({ status: "answered", optionValue: "Production" });
+  });
+
+  it.each(["already-terminal", "denied"])("edits the %s settlement path to a terminal heading", async status => {
+    register();
+    gateway.resolveOption.mockResolvedValueOnce({ status });
+    await answer();
+    expect(edits).toEqual([{ type: "question", question: status === "already-terminal"
+      ? "That question is no longer active." : "That question answer was not accepted." }]);
+  });
+
+  it("does not expire a poll while its accepted settlement is in flight", async () => {
+    vi.useFakeTimers();
+    register();
+    let finish!: () => void;
+    gateway.resolveOption.mockImplementationOnce(async request => {
+      await new Promise<void>(resolve => { finish = resolve; });
+      expect(await request.authorize()).toBe(true);
+      return { status: "answered", questionId, optionValue: request.optionValue };
+    });
+    await vi.advanceTimersByTimeAsync(60 * 60 * 1000 - 5000);
+    const pending = answer();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(edits).toEqual([]);
+    finish();
+    expect(await pending).toMatchObject({ status: "answered" });
+    expect(edits[0].question).toBe("Answered: Production by Alice");
+  });
+
+  it("re-arms after a transient settlement and edits retry guidance without a new message", async () => {
+    register();
+    gateway.resolveOption.mockRejectedValueOnce(new Error("network unavailable"));
+    await expect(answer()).rejects.toThrow("network unavailable");
+    expect(edits).toEqual([{ type: "question", question: "Couldn't submit - tap again or reply in text" }]);
+    expect(await answer()).toMatchObject({ status: "answered" });
+  });
+
+  it("does not wait for a stalled terminal edit after successful settlement", async () => {
+    vi.useFakeTimers();
+    register();
+    const original = fetchImpl.getMockImplementation()!;
+    fetchImpl.mockImplementation((url, init) => String(url).endsWith("/submessage")
+      ? new Promise(() => {}) : original(url, init));
+    let result: unknown;
+    void answer().then(value => { result = value; });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(result).toMatchObject({ status: "answered" });
+    await vi.advanceTimersByTimeAsync(10000);
+  });
+
+  it.each(["deadline", "shutdown"])("bounds settlement on %s and denies a late Gateway write", async mode => {
+    vi.useFakeTimers();
+    register();
+    const controller = new AbortController();
+    let request: any;
+    gateway.resolveOption.mockImplementationOnce(async params => {
+      request = params;
+      return await new Promise(() => {});
+    });
+    const message = await store.readVote({ event: event(), accountId: "default", client, botUserId: "999" });
+    const pending = store.intercept({ cfg: {}, questionVote: true, abortSignal: controller.signal,
+      message: { accountId: "default", conversation, senderId: identity.email, text: message!.content! } });
+    const rejected = expect(pending).rejects.toThrow(mode === "deadline" ? "timed out" : "stopping");
+    await vi.advanceTimersByTimeAsync(0);
+    if (mode === "deadline") await vi.advanceTimersByTimeAsync(10000);
+    else controller.abort(new Error("stopping"));
+    await rejected;
+    expect(await request.authorize()).toBe(false);
+    expect(await answer()).toMatchObject({ status: "answered" });
+  });
+
+  it.each([
+    { path: "/api/v1/users/8", status: 404, gone: true },
+    { path: "/api/v1/users/8", status: 429, gone: false },
+    { path: "/api/v1/messages/9001", status: 503, gone: false },
+    { path: "/api/v1/messages/9001", status: 200, msg: "Invalid message(s)", gone: true },
+    { path: "/api/v1/messages/9001", status: 200, msg: "Database unavailable", gone: false },
+  ])("classifies lookup at $path with $status / $msg", async test => {
+    register();
+    const original = fetchImpl.getMockImplementation()!;
+    fetchImpl.mockImplementation((url, init) => new URL(String(url)).pathname === test.path
+      ? Promise.resolve(Response.json({ result: "error", msg: test.msg ?? "unavailable" }, { status: test.status }))
+      : original(url, init));
+    const lookup = store.readVote({ event: event(), accountId: "default", client, botUserId: "999" });
+    if (test.gone) expect(await lookup).toBeUndefined();
+    else await expect(lookup).rejects.toThrow();
+    expect(gateway.resolveOption).not.toHaveBeenCalled();
+  });
   it("normalizes canonical-order labels without server list stripping or duplicate suppression", () => {
     const preparation = store.prepare(payload([" - Same\n label ", "- Same label"]), "poll")!;
     expect(preparation.pollContent).toBe("/poll Where now?\n(1) - Same label\n(2) - Same label");
@@ -204,7 +305,7 @@ describe("native poll question bindings", () => {
     expect(await answer()).toMatchObject({ status: "answered" });
     await answer();
     expect(gateway.resolveOption).toHaveBeenCalledTimes(1);
-    expect(log).toHaveBeenCalledWith(expect.stringContaining("unable to edit poll question 9001"));
+    await vi.waitFor(() => expect(log).toHaveBeenCalledWith(expect.stringContaining("unable to edit poll question 9001")));
   });
 
   it("edits expiry once, then ignores votes and rejects stale numeric fallback", async () => {

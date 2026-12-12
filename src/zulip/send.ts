@@ -438,7 +438,7 @@ export async function sendMessageZulip(
     ? zulipQuestionZformStore.prepare({
         presentation: opts.presentation,
         channelData: opts.channelData,
-      })
+      }, account.config.questions?.widget)
     : undefined;
   const presentationWidget = questionPreparation
     ? undefined
@@ -446,10 +446,11 @@ export async function sendMessageZulip(
   const questionStreamId = questionPreparation && target.kind !== "user"
     ? await resolveZulipStreamId(client, target.stream)
     : undefined;
-  const widgetContent = questionPreparation?.widgetContent ?? presentationWidget ?? resolveZulipWidgetContent({
+  const widgetContent = questionPreparation?.pollContent ? undefined : questionPreparation?.widgetContent ?? presentationWidget ?? resolveZulipWidgetContent({
     presentation: undefined,
     channelData: opts.channelData,
   });
+  if (questionPreparation?.pollContent) message = questionPreparation.pollContent;
 
   if (!message && !widgetContent) {
     throw new Error("Zulip message is empty");

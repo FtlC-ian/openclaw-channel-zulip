@@ -2948,7 +2948,7 @@ describe("reaction continuation ingress", () => {
     expect(state.core.channel.reply.dispatchReplyWithBufferedBlockDispatcher).not.toHaveBeenCalled();
   });
 
-  describe.each(["native", "mobile"] as const)("real outbound to inbound %s question controls", (form) => {
+  describe.each(["native", "mobile", "poll"] as const)("real outbound to inbound %s question controls", (form) => {
     it.each([
       { policy: "allowed stream", dm: false, allowed: true },
       { policy: "allowed DM", dm: true, allowed: true },
@@ -2969,6 +2969,7 @@ describe("reaction continuation ingress", () => {
       state.account.config.groupAllowFrom = [sender];
       state.account.config.dmPolicy = "pairing";
       state.account.config.groupPolicy = "allowlist";
+      if (form === "poll") state.account.config.questions = { widget: "poll" };
       state.pairingAllowFrom = [sender];
       state.client.request.mockReset().mockImplementation(async (path, options) => {
         if (path === "/users/me/subscriptions?include_all_public_streams=true") {
@@ -2977,6 +2978,12 @@ describe("reaction continuation ingress", () => {
         if (path === "/messages" && options?.method === "POST") {
           return { result: "success", id: 9100 } as never;
         }
+        if (path === "/users/8") return { result: "success", user: { user_id: 8, email: sender, full_name: "Alice" } } as never;
+        if (path === "/messages/9100?allow_empty_topic_name=true") return { result: "success", message: {
+          ...(dm ? makePrivateMessage(9100) : makeChannelMessage(9100)), sender_id: "999",
+          ...(dm ? { display_recipient: [{ id: 999, email: state.botUser.email }, { id: 8, email: sender }] } : {}),
+        } } as never;
+        if (path === "/submessage") return { result: "success" } as never;
         throw new Error(`Unexpected offline API request: ${path}`);
       });
       state.client.fetchImpl.mockImplementation(async (url, init) => {
@@ -3006,7 +3013,11 @@ describe("reaction continuation ingress", () => {
         }));
         const posted = state.client.request.mock.calls.find(([path]) => path === "/messages")!;
         const body = new URLSearchParams(posted[1]!.body);
-        const widget = JSON.parse(body.get("widget_content")!);
+        const widget = body.has("widget_content") ? JSON.parse(body.get("widget_content")!) : undefined;
+        if (form === "poll") {
+          expect(body.has("widget_content")).toBe(false);
+          expect(body.get("content")).toBe("/poll Choose an option\n(1) Staging\n(2) Production");
+        }
         const content = form === "native" ? widget.extra_data.choices[1].reply : '<ol start="2"><li>Production</li></ol>';
 
         if (policy === "revoked group allowlist") state.account.config.groupAllowFrom = ["other@example.test"];
@@ -3024,9 +3035,12 @@ describe("reaction continuation ingress", () => {
         }
         state.sendMessageZulip.mockClear();
         state.client.request.mockClear();
-        state.pollResponses = [{ result: "success", events: [1, 2].map((id) => ({
+        state.pollResponses = [{ result: "success", events: [1, 2].map((id) => form === "poll" ? {
+          id, type: "submessage", message_id: 9100, sender_id: 8, msg_type: "widget",
+          content: JSON.stringify({ type: "vote", key: "canned,1", vote: 1 }),
+        } : {
           id, type: "message", message: { ...(dm ? makePrivateMessage(++state.nextQuestionMessageId) : makeChannelMessage(++state.nextQuestionMessageId)), content },
-        })) }];
+        }) }];
         await runMonitorOnce();
         expect(questionRuntimeMocks.resolveOption).toHaveBeenCalledTimes(allowed ? 1 : 0);
         if (allowed) expect(questionRuntimeMocks.resolveOption).toHaveBeenCalledWith(expect.objectContaining({ questionId, optionValue: "Production" }));
@@ -3035,7 +3049,15 @@ describe("reaction continuation ingress", () => {
         expect(state.upsertPairingRequest).not.toHaveBeenCalled();
         if (!allowed) {
           expect(state.sendMessageZulip).not.toHaveBeenCalled();
-          expect(state.client.request).not.toHaveBeenCalled();
+          if (form !== "poll") expect(state.client.request).not.toHaveBeenCalled();
+          expect(state.client.request.mock.calls.filter(([path]) => path === "/submessage")).toHaveLength(0);
+        } else if (form === "poll") {
+          const edits = state.client.request.mock.calls.filter(([path]) => path === "/submessage");
+          expect(edits).toHaveLength(1);
+          const edit = new URLSearchParams(edits[0][1]!.body);
+          expect(JSON.parse(edit.get("content")!)).toEqual({ type: "question", question: "Answered: Production by Alice" });
+          expect(state.deleteZulipMessage).not.toHaveBeenCalled();
+          expect(state.client.request.mock.calls.some(([path]) => path === "/messages")).toBe(false);
         } else {
           await questionRuntimeMocks.registerChannelDelivery.mock.calls[0]![0].finalize("Answered: Production");
           const replacement = new URLSearchParams(state.client.request.mock.calls.find(([path]) => path === "/messages")![1]!.body);
@@ -3724,7 +3746,7 @@ describe("reaction continuation ingress", () => {
 
     expect(registerZulipQueueMock).toHaveBeenCalledTimes(2);
     for (const call of registerZulipQueueMock.mock.calls) {
-      expect(call[1]).toEqual({ eventTypes: ["message", "reaction"], streams: ["*"] });
+      expect(call[1]).toEqual({ eventTypes: ["message", "reaction", "submessage"], streams: ["*"] });
     }
   });
 
@@ -3740,7 +3762,7 @@ describe("reaction continuation ingress", () => {
 
     expect(registerZulipQueueMock).toHaveBeenCalledWith(
       state.client,
-      { eventTypes: ["message", "reaction"], streams: ["general"] },
+      { eventTypes: ["message", "reaction", "submessage"], streams: ["general"] },
     );
   });
 
@@ -5727,7 +5749,7 @@ describe("reaction continuation ingress", () => {
       const { fingerprintZulipQueueRegistration } = await import("./client.js");
       const checkpoint = openZulipQueueCheckpoint(state.core.state, "default")!;
       await checkpoint.save({ version: 1, realmOrigin: new URL(state.account.baseUrl).origin, botUserId: "999",
-        registrationFingerprint: fingerprintZulipQueueRegistration({ eventTypes: ["message", "reaction"] }), queueId: "expired", lastEventId: 200 });
+        registrationFingerprint: fingerprintZulipQueueRegistration({ eventTypes: ["message", "reaction", "submessage"] }), queueId: "expired", lastEventId: 200 });
       const controller = new AbortController();
       getZulipEventsWithRetryMock.mockImplementationOnce(async () => {
         if (form === "thrown") throw Object.assign(new Error("BAD_EVENT_QUEUE_ID"), { code: "BAD_EVENT_QUEUE_ID" });
@@ -5750,7 +5772,7 @@ describe("reaction continuation ingress", () => {
       const { openZulipQueueCheckpoint } = await import("./queue-checkpoint.js");
       const { fingerprintZulipQueueRegistration } = await import("./client.js");
       const value = { version: 1 as const, realmOrigin: new URL(state.account.baseUrl).origin, botUserId: "999",
-        registrationFingerprint: fingerprintZulipQueueRegistration({ eventTypes: ["message", "reaction"] }), queueId: "saved", lastEventId: 200 };
+        registrationFingerprint: fingerprintZulipQueueRegistration({ eventTypes: ["message", "reaction", "submessage"] }), queueId: "saved", lastEventId: 200 };
       await openZulipQueueCheckpoint(state.core.state, "default")!.save({ ...value, [field]: "different" });
       await runMonitorOnce();
       expect(registerZulipQueueMock).toHaveBeenCalledTimes(1);
@@ -6018,6 +6040,68 @@ describe("reaction continuation ingress", () => {
       }
     });
 
+    it("replaces the pre-poll fingerprint once and retains the ordered prefix across a failed authenticated vote lookup", async () => {
+      vi.stubEnv("OPENCLAW_ALLOW_MULTI_GATEWAY", "");
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      state.autoAbort = false;
+      state.account.config.allowFrom = ["user8@zlp.pubnerd.app"];
+      state.account.config.groupAllowFrom = ["user8@zlp.pubnerd.app"];
+      const fixture = await realIngressFixture();
+      const { openZulipQueueCheckpoint } = await import("./queue-checkpoint.js");
+      const { fingerprintZulipQueueRegistration } = await import("./client.js");
+      const { zulipQuestionZformStore: store } = await import("./question-zform.js");
+      const checkpoint = openZulipQueueCheckpoint(state.core.state, "default")!;
+      await checkpoint.save({ version: 1, realmOrigin: new URL(state.account.baseUrl).origin,
+        botUserId: "999", registrationFingerprint: fingerprintZulipQueueRegistration({ eventTypes: ["message", "reaction"] }),
+        queueId: "pre-poll", lastEventId: 99 });
+      const questionId = "ask_0123456789abcdef0123456789abcdef";
+      store.clear();
+      const preparation = store.prepare({ channelData: { askUser: { questionId, optionValues: ["One", "Two"] } },
+        presentation: { blocks: [{ type: "buttons", buttons: ["One", "Two"].map(optionValue => ({
+          label: optionValue, action: { type: "question", questionId, optionValue },
+        })) }] } }, "poll")!;
+      store.register({ preparation, accountId: "default", client: state.client,
+        conversation: { kind: "stream", stream: "4", topic: "zulip-plugin-pr" },
+        authorizedSenderId: "user8@zlp.pubnerd.app", sourceMessageId: "9100", sourceText: preparation.pollContent! });
+      questionRuntimeMocks.resolveOption.mockReset().mockResolvedValue({ status: "answered", questionId, optionValue: "Two" });
+      let fail = true;
+      state.client.request.mockImplementation(async path => {
+        if (path === "/users/8") {
+          if (fail) { fail = false; throw new Error("authenticated user lookup unavailable"); }
+          return { result: "success", user: { user_id: 8, email: "user8@zlp.pubnerd.app", full_name: "Alice" } } as never;
+        }
+        if (path === "/messages/9100?allow_empty_topic_name=true") return { result: "success", message: { ...makeChannelMessage(9100), sender_id: "999" } } as never;
+        if (path === "/submessage") return { result: "success" } as never;
+        throw new Error(`Unexpected request ${path}`);
+      });
+      const batch = [{ id: 1, type: "heartbeat" }, { id: 5, type: "submessage", message_id: 9100, sender_id: 8,
+        msg_type: "widget", content: JSON.stringify({ type: "vote", key: "canned,1", vote: 1 }) }, { id: 9, type: "heartbeat" }];
+      const cursors: number[] = [];
+      const controller = new AbortController();
+      getZulipEventsWithRetryMock.mockImplementation(async (_client, params) => {
+        cursors.push(params.lastEventId);
+        if (params.lastEventId === 9) controller.abort();
+        return { result: "success", events: batch.filter(event => event.id > params.lastEventId) };
+      });
+      const runtime = { log: vi.fn(), error: vi.fn(), exit: vi.fn() };
+      let done = false;
+      const running = runMonitorOnce(controller, runtime).finally(() => { done = true; });
+      try {
+        await pumpUntil(() => done);
+        await running;
+        expect(cursors).toEqual([0, 1, 9]);
+        expect(registerZulipQueueMock).toHaveBeenCalledTimes(1);
+        expect(questionRuntimeMocks.resolveOption).toHaveBeenCalledTimes(1);
+        expect((await checkpoint.load())?.lastEventId).toBe(9);
+        expect((await checkpoint.load())?.registrationFingerprint).toBe(fingerprintZulipQueueRegistration({ eventTypes: ["message", "reaction", "submessage"] }));
+        expect(await fixture.raw.listPending({ limit: "all" })).toEqual([]);
+        expect(state.core.channel.inbound.dispatch).not.toHaveBeenCalled();
+        expect(runtime.error).toHaveBeenCalledWith(expect.stringContaining("authenticated user lookup unavailable"));
+      } finally {
+        controller.abort(); await running; store.clear(); await fixture.dispose();
+      }
+    });
+
     it("does not advance a prefix across an earlier deferred admission when later events finish first", async () => {
       vi.stubEnv("OPENCLAW_ALLOW_MULTI_GATEWAY", "");
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
@@ -6073,7 +6157,7 @@ describe("reaction continuation ingress", () => {
       const { fingerprintZulipQueueRegistration } = await import("./client.js");
       const checkpoint = openZulipQueueCheckpoint(state.core.state, "default")!;
       if (mode === "resumed") await checkpoint.save({ version: 1, realmOrigin: new URL(state.account.baseUrl).origin,
-        botUserId: "999", registrationFingerprint: fingerprintZulipQueueRegistration({ eventTypes: ["message", "reaction"] }), queueId: "saved-queue", lastEventId: 1000 });
+        botUserId: "999", registrationFingerprint: fingerprintZulipQueueRegistration({ eventTypes: ["message", "reaction", "submessage"] }), queueId: "saved-queue", lastEventId: 1000 });
       await fixture.seed(100);
       const oldIds = (await fixture.raw.listPending({ limit: "all" })).map((row: any) => row.id);
       const batch = Array.from({ length: 200 }, (_, index) => ({ id: 1001 + index * 2, type: "message", message: fixture.message(98100000 + index) }));
@@ -6141,7 +6225,7 @@ describe("reaction continuation ingress", () => {
       const { fingerprintZulipQueueRegistration } = await import("./client.js");
       const checkpoint = openZulipQueueCheckpoint(state.core.state, "default")!;
       await checkpoint.save({ version: 1, realmOrigin: new URL(state.account.baseUrl).origin, botUserId: "999",
-        registrationFingerprint: fingerprintZulipQueueRegistration({ eventTypes: ["message", "reaction"] }), queueId: "still-valid-old", lastEventId: 0 });
+        registrationFingerprint: fingerprintZulipQueueRegistration({ eventTypes: ["message", "reaction", "submessage"] }), queueId: "still-valid-old", lastEventId: 0 });
       const batch = Array.from({ length: 801 }, (_, index) => ({ id: index + 1, type: "message", message: fixture.message(98700000 + index) }));
       const queues: string[] = [];
       let controller = new AbortController();

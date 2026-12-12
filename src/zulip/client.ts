@@ -85,6 +85,9 @@ export type ZulipMessage = {
 };
 
 export type ZulipEvent = {
+  sender_id?: number;
+  msg_type?: string;
+  content?: string;
   op?: string;
   user_id?: number;
   message_id?: number;

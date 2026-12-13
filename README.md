@@ -59,6 +59,9 @@ Free-text, multi-select and multi-question prompts keep their existing text beha
 and approvals are unchanged. Numeric/text/list fallback remains available.
 
 Polls are sent as `/poll` content with canonical-order numbered, single-line labels.
+The question is the poll heading, not a duplicate text/options message; only extra
+presentation prose is sent separately. Numbers, option text and free-text replies
+still work without the text list.
 Only positive votes on the original `canned,N` options from the bound authorized
 sender can answer; added options, unvotes and later votes cannot. Account, realm/bot,
 actual sent message/conversation and current inbound authorization are checked.

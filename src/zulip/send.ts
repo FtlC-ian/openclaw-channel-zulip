@@ -275,7 +275,16 @@ export async function sendMessageZulip(
         client, to: normalizedTarget.normalized, topic: opts.topic, accountId: account.accountId, config: account.config,
       });
   if (fallback) logger.warn?.("zulip routing fallback", fallback);
-  let message = text?.trim() ?? "";
+  const questionDeliveryContext = getZulipQuestionDeliveryContext();
+  const questionPreparation = questionDeliveryContext
+    ? zulipQuestionZformStore.prepare({
+        presentation: opts.presentation,
+        channelData: opts.channelData,
+      }, account.config.questions?.widget)
+    : undefined;
+  let message = questionPreparation?.pollContent
+    ? questionPreparation.pollContext ?? ""
+    : text?.trim() ?? "";
   const rawMediaUrl = opts.mediaUrl?.trim();
   let mediaUrl = rawMediaUrl;
   let tempFilePath: string | undefined;
@@ -433,13 +442,6 @@ export async function sendMessageZulip(
     };
   })();
 
-  const questionDeliveryContext = getZulipQuestionDeliveryContext();
-  const questionPreparation = questionDeliveryContext
-    ? zulipQuestionZformStore.prepare({
-        presentation: opts.presentation,
-        channelData: opts.channelData,
-      }, account.config.questions?.widget)
-    : undefined;
   const presentationWidget = questionPreparation
     ? undefined
     : presentationToZulipWidgetContent(opts.presentation);
@@ -451,7 +453,7 @@ export async function sendMessageZulip(
     channelData: opts.channelData,
   });
   if (questionPreparation?.pollContent) {
-    if (message.trim()) {
+    if (message) {
       if (target.kind === "user") await sendZulipPrivateMessage(client, { to: target.email, content: message });
       else await sendZulipStreamMessage(client, { stream: target.stream, topic: target.topic, content: message });
     }

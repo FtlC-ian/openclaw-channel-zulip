@@ -423,6 +423,99 @@ describe("sendMessageZulip media and presentation", () => {
       expect.objectContaining({ content: "Report\n/user_uploads/test/report.pdf" }));
   });
 
+  it.each([
+    { extraProse: false, title: undefined },
+    { extraProse: true, title: undefined },
+    { extraProse: false, title: "Dinner\u0085tonight" },
+    { extraProse: true, title: "Dinner\u0085tonight" },
+  ])("sends only presentation prose and a single poll (extra prose: $extraProse, title: $title)", async ({ extraProse, title }) => {
+    sendState.sendZulipStreamMessage.mockClear();
+    const original = sendState.account.config;
+    sendState.account.config = { ...original, questions: { widget: "poll" } };
+    const register = vi.spyOn(zulipQuestionZformStore, "register").mockReturnValue(true);
+    const questionId = "ask_0123456789abcdef0123456789abcdef";
+    const pollContent = `/poll ${title ? "Dinner tonight: " : ""}Ian, what would you like for dinner?\n(1) Tacos: With salsa\n(2) Pizza`;
+    try {
+      await runWithZulipQuestionDeliveryContext({ authorizedSenderId: "alice@example.test",
+        conversation: { kind: "stream", stream: "4", topic: "dinner" } }, () =>
+        sendMessageZulip("stream:general:dinner", "Question for you:\nDinner\nIan, what would you like for dinner?\n1. Tacos\n2. Pizza\nOther: reply with your own answer.\nReply with the number, the option text, or your own answer.", {
+          cfg: {}, channelData: { askUser: { questionId, optionValues: ["Tacos", "Pizza"] } },
+          presentation: { title, blocks: [
+            { type: "text", text: "Ian, what would you like\u001cfor dinner?" },
+            { type: "text", text: "- Tacos: With salsa\n- Pizza\n\nReply with the number, the option text, or your own answer." },
+            ...(extraProse ? [{ type: "text" as const, text: "The kitchen closes at nine." }] : []),
+            { type: "buttons", buttons: [
+              ...["Tacos", "Pizza"].map(optionValue => ({ label: optionValue,
+                action: { type: "question" as const, questionId, optionValue } })),
+              { label: "Other…", action: { type: "question", questionId, intent: "custom-input" } },
+            ] },
+          ] },
+        }));
+      expect(sendState.sendZulipStreamMessage.mock.calls.map(([, params]) => params)).toEqual([
+        ...(extraProse ? [{ stream: "general", topic: "dinner", content: "The kitchen closes at nine." }] : []),
+        { stream: "general", topic: "dinner", content: pollContent, widgetContent: undefined },
+      ]);
+      expect(register).toHaveBeenCalledWith(expect.objectContaining({ sourceText: pollContent }));
+    } finally { sendState.account.config = original; register.mockRestore(); }
+  });
+
+  it.each([
+    { extra: "uploaded media", widget: "poll", redirected: false, media: true },
+    { extra: "routing notice", widget: "poll", redirected: true, media: false },
+    { extra: "media and routing notice", widget: "poll", redirected: true, media: true },
+    { extra: "media and routing notice", widget: "zform", redirected: true, media: true },
+    { extra: "media and routing notice", widget: undefined, redirected: true, media: true },
+  ] as const)("preserves $extra for $widget delivery", async ({ widget, redirected, media }) => {
+    const original = sendState.account.config;
+    sendState.account.config = { questions: { widget: widget ?? "poll" } };
+    const register = vi.spyOn(zulipQuestionZformStore, "register").mockReturnValue(true);
+    const convert = sendState.runtime.channel.text.convertMarkdownTables;
+    convert.mockImplementation(text => text.replace("| Closing | 9pm |", "Closing: 9pm"));
+    sendState.sendZulipPrivateMessage.mockClear();
+    sendState.runtime.channel.media.readRemoteMediaBuffer.mockResolvedValueOnce({ buffer: Buffer.from("report") });
+    sendState.runtime.channel.media.saveMediaBuffer.mockResolvedValueOnce({ path: "/managed/report.pdf" });
+    const to = "user:alice@example.test";
+    const questionId = "ask_0123456789abcdef0123456789abcdef";
+    const fallbackText = "Question for you:\nDinner?\n1. Tacos\n2. Pizza\nReply with the number or option text.";
+    try {
+      await runWithZulipQuestionDeliveryContext({ authorizedSenderId: "alice@example.test",
+        conversation: { kind: "dm", recipient: "alice@example.test" } }, () => sendMessageZulip(to, fallbackText, {
+        cfg: { channels: { zulip: { allowFrom: ["alice@example.test"] } } },
+        ...(media ? { mediaUrl: "https://files.example.test/report.pdf" } : {}),
+        ...(redirected ? { routingFallback: { reason: "missing-delivery-context" as const, requestedTarget: to,
+          selectedAccountId: "default", destination: "user:owner@example.test", recipient: "bot-owner" as const } } : {}),
+        channelData: {
+          ...(widget ? { askUser: { questionId, optionValues: ["Tacos", "Pizza"] } } : {}),
+        },
+        ...(widget ? { presentation: { blocks: [
+          { type: "text" as const, text: "Dinner?" },
+          { type: "text" as const, text: "| Closing | 9pm |" },
+          { type: "buttons" as const, buttons: ["Tacos", "Pizza"].map(optionValue => ({ label: optionValue,
+            action: { type: "question" as const, questionId, optionValue } })) },
+        ] } } : {}),
+      }));
+      const sends = sendState.sendZulipPrivateMessage.mock.calls.map(([, params]) => params);
+      expect(sends).toHaveLength(widget === "poll" ? 2 : 1);
+      expect(sends[0].to).toBe(redirected ? "owner@example.test" : "alice@example.test");
+      if (media) expect(sends[0].content).toContain("/user_uploads/test/report.pdf");
+      if (redirected) expect(sends[0].content).toContain("⚠️ **OpenClaw routing fallback**");
+      if (widget === "poll") {
+        expect(sends[0].content).toContain("Closing: 9pm");
+        expect(sends[0].content).not.toMatch(/Question for you:|1\. Tacos|Reply with the number/);
+        expect(sends[1]).toEqual({ to: sends[0].to, content: "/poll Dinner?\n(1) Tacos\n(2) Pizza", widgetContent: undefined });
+      } else {
+        expect(sends[0].content).toContain(fallbackText);
+        expect(sends[0].widgetContent).toEqual(widget === "zform" ? expect.objectContaining({ widget_type: "zform" }) : undefined);
+      }
+    } finally {
+      sendState.account.config = original;
+      register.mockRestore();
+      convert.mockImplementation(text => text);
+      sendState.runtime.channel.media.readRemoteMediaBuffer.mockReset();
+      sendState.runtime.channel.media.saveMediaBuffer.mockReset();
+    }
+  });
+
   it("binds an ask_user widget to the exact sent stream rather than its reply context", async () => {
     const questionId = "ask_0123456789abcdef0123456789abcdef";
     const register = vi.spyOn(zulipQuestionZformStore, "register").mockReturnValue(true);

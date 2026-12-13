@@ -21,6 +21,7 @@ const ACTIVE_TTL_MS = 60 * 60 * 1_000;
 const TERMINAL_TTL_MS = 24 * 60 * 60 * 1_000;
 const MAX_TERMINAL_SUFFIX = 512;
 const MAX_BINDINGS = 2_000;
+const MAX_POLL_OPTION_LENGTH = 512;
 
 type ZulipQuestionConversation =
   | { kind: "dm"; recipient: string }
@@ -52,6 +53,7 @@ type QuestionButton = {
 
 export type ZulipQuestionZformPreparation = {
   pollContent?: string;
+  pollContext?: string;
   nonce: string;
   questionId: string;
   optionValues: string[];
@@ -217,6 +219,49 @@ function pollLine(value: string): string {
   return value.replace(/[\s\x1c-\x1e\x85]+/gu, " ").trim();
 }
 
+function pollPresentation(presentation: MessagePresentation | undefined, buttons: QuestionButton[]): { pollHeading: string; pollContext: string; pollOptions: string[] } {
+  const guidance = new Set([
+    "Reply with the number or option text.",
+    "Reply with the number, the option text, or your own answer.",
+    "Other: reply with your own answer.",
+  ]);
+  let optionText = buttons.map(button => button.label);
+  const prose = (presentation?.blocks ?? []).flatMap(block => {
+    if (block.type !== "text") return [];
+    const text = block.text.trim();
+    // Core exposes descriptions only in this presentation block, not in buttons
+    // or channelData. Match its canonical-order labels before extracting prose.
+    if (text.startsWith("- ") && guidance.has(text.split("\n").at(-1)!.trim())) {
+      const options = text.slice(0, text.lastIndexOf("\n\n"));
+      let offset = 0;
+      const rendered: string[] = [];
+      for (const [index, button] of buttons.entries()) {
+        const prefix = `- ${button.label}`;
+        if (!options.startsWith(prefix, offset)) break;
+        const start = offset + prefix.length;
+        const end = index + 1 < buttons.length ? options.indexOf(`\n- ${buttons[index + 1]!.label}`, start) : options.length;
+        if (end < 0) break;
+        const suffix = options.slice(start, end);
+        if (suffix && !suffix.startsWith(": ")) break;
+        rendered.push(`${button.label}${suffix}`);
+        offset = end + 1;
+      }
+      if (rendered.length === buttons.length) optionText = rendered;
+      return [];
+    }
+    const clean = text.split("\n").filter(line => !guidance.has(line.trim())).join("\n").trim();
+    return clean ? [clean] : [];
+  });
+  const prompt = prose.shift();
+  const title = presentation?.title?.trim();
+  return {
+    pollHeading: pollLine(title && prompt && pollLine(title) !== pollLine(prompt)
+      ? `${title}: ${prompt}` : prompt || title || "Choose an option"),
+    pollContext: prose.join("\n\n"),
+    pollOptions: optionText.map(pollOption),
+  };
+}
+
 async function boundedPollOperation<T>(signal: AbortSignal | undefined, operation: (signal: AbortSignal) => Promise<T>): Promise<T> {
   const controller = new AbortController();
   const abort = () => controller.abort(signal?.reason);
@@ -245,7 +290,9 @@ function permanentVoteLookupFailure(error: unknown): boolean {
 }
 
 function pollOption(value: string, index: number): string {
-  return `(${index + 1}) ${pollLine(value)}`;
+  const line = pollLine(value);
+  const capped = line.length > MAX_POLL_OPTION_LENGTH ? `${line.slice(0, MAX_POLL_OPTION_LENGTH - 1)}…` : line;
+  return `(${index + 1}) ${capped}`;
 }
 
 function buildControlToken(nonce: string, optionIndex: number): string {
@@ -469,9 +516,9 @@ export class ZulipQuestionZformStore {
       return undefined;
     }
     const nonce = randomBytes(16).toString("base64url");
-    const labels = buttons.map((button, index) => pollOption(button.label, index));
+    const poll = widget === "poll" ? pollPresentation(payload.presentation, buttons) : undefined;
     return {
-      ...(widget === "poll" ? { pollContent: `/poll ${pollLine(resolveHeading(payload.presentation))}\n${labels.join("\n")}` } : {}),
+      ...(poll ? { pollContent: `/poll ${poll.pollHeading}\n${poll.pollOptions.join("\n")}`, pollContext: poll.pollContext } : {}),
       nonce,
       questionId: binding.questionId,
       optionValues: binding.optionValues,

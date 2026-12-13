@@ -50,8 +50,10 @@ No SDK/dependency/config changes are permitted in this pass.
   canonical values or indices, even if two presentation labels normalize equally.
   Every Python `str.splitlines()` delimiter is normalized, including U+001C–001E
   and U+0085, which JavaScript's `\s` does not cover. The heading uses the same rule.
-  Nonempty prompt text is delivered as an ordinary context message immediately
-  before the one native poll, never discarded or rendered as a second widget.
+  The presentation prompt becomes the poll heading. Only additional presentation
+  prose is delivered as one context message before the poll; core's rendered
+  fallback, option-description block and reply boilerplate are not sent separately.
+  Option descriptions from that block are included on their corresponding poll lines.
 - `readVote` translates only authenticated, source-checked poll events into an
   opaque question control. The monitor passes it through the **same** live
   stream, DM, pairing, group and command authorization path as zform, not a second
@@ -103,6 +105,112 @@ The pinned OpenClaw 2026.9.6 `gateway-question` prompt builder only emits canoni
 `askUser.optionValues` for one non-secret, non-multi-select question with 2–4 unique
 values. Its question resolver independently rejects multi-select/secret records.
 The channel reuses this metadata contract, not a new multi-choice poll protocol.
+
+## Single-message poll correction (#149)
+
+Structural scope: only successfully prepared `questions.widget=poll` deliveries
+change. Canonical options, authorization, memory-only bindings, settlement and
+expiry/edit ordering remain unchanged. Zform and unsupported/non-question sends
+retain their existing message path.
+
+Installed core was inspected read-only at
+`/opt/homebrew/lib/node_modules/openclaw/dist/gateway-question-DkyPO7Kh.mjs`
+(lines 5–9, `buildAgentHarnessQuestionPresentation` and
+`buildAgentHarnessQuestionPromptPayload`) and `ask-user-tool-6rknIfR4.mjs`
+(line 3, `sendQuestionToolPrompt`). Actual `ask_user` uses the intro `Question for
+you:`. Its fallback includes the header, question, numbered choices, optional
+`Other: reply with your own answer.` and final reply guidance. Its presentation
+has **no title**: text block 1 is `formatQuestionText(question)`, text block 2 is
+all `- label[: description]` lines plus a blank line and the exact reply guidance,
+and block 3 contains canonical choice buttons plus optional `Other…` control.
+The header (e.g. Dinner) is only in the fallback. No parsing of that fallback is
+needed. Explicit presentation overrides can supply a title or more prose.
+
+The first prose block is used as the question heading. A supplied title is folded
+in as `title: question` (unless identical), keeping it on the same normalized
+line; core's ordinary no-title presentation uses just the question. Core's
+option/guidance block is omitted from context after extracting descriptions for
+the poll lines. Remaining prose blocks are joined into one
+context message. No extra prose means one poll only. Typed numeric/label answers
+still resolve canonically; Other/free text follows normal inbound dispatch and
+the existing core question interception. Expired text also follows ordinary
+dispatch, while stale votes remain ignored. No new typed-answer protocol exists.
+
+Test-value audit skill was searched and explicitly read but is unavailable;
+manual gate:
+
+| Contract / credible regression | Primary boundary / overlap disposition | Evidence |
+| --- | --- | --- |
+| No fallback duplication; preserve only extra prose; normalize heading/title | `send.test.ts` inspects actual send parameters and registration; four cases cover core's no-title shape and title overrides, each with/without prose | New initial two regression cases against unchanged fa8bd2a production: 2 failed / 46 skipped, showing the full `Question for you:` text and title-only heading; log `zulip149-single-message-red.log` in task TMPDIR |
+| Context/poll ordering in streams and DMs, existing policy fences | Existing real outbound→monitor matrix now uses the core-shaped prompt/options blocks plus extra prose; no duplicate policy suite added | Exactly one prose context then one poll; no `widget_content`; canonical vote settlement and denied controls unchanged |
+| Numeric/case-insensitive label settlement without fallback text | Existing poll store text/list cases expanded with `2` and `production`; original HTML ordered-list case retained for its distinct mobile parsing boundary | Canonical Production resolution exactly once, terminal edit, duplicate vote ignored |
+| Other/free-text and expired answers are not swallowed | Existing monitor ordinary-dispatch case expanded with active `Other`/free text and expired free text; prior numeric/label expiry cases retained | Actual buildContext/dispatcher called once; no canonical option settlement or unsolicited feedback |
+| Zform and non-question compatibility | Existing zform/send/full-suite owners retained, no copied implementation assertions | Full verification receipt below |
+
+No test-only seam: `pollContext` is consumed by the production send path;
+`pollPresentation` is private and used by preparation only. Existing preparation,
+register, recognizes/intercept/readVote, public type, SDK and monitor callers were
+checked. No dependency, manifest, durable-storage or monitor production change.
+Transport tests prove plugin delivery/routing, not live UI or core resumption.
+
+Verification: full `npm test` passed 42 Vitest files / 1,252 tests and all 15
+Node script tests. `npm run build` passed TypeScript, generated manifest check
+and all 36 SDK specifiers; `git diff --check` passed. Logs are
+`zulip149-single-message-{red,focused,full,build}.log` under
+`/Volumes/WorkingSpace/openclaw/tmp`. Dependencies were copied copy-on-write
+from the prior worktree using `cp -cR`; no install, push, external comment,
+configuration change or deployment was performed.
+
+### PR #160 final cycle: option descriptions
+
+Data-source inspection: installed core 2026.12.8's
+`gateway-question-DkyPO7Kh.mjs`, `buildAgentHarnessQuestionPromptPayload`, passes
+only `questionId` and canonical `optionValues` in `channelData.askUser`.
+`buildAgentHarnessQuestionPresentation` puts only labels and question actions in
+buttons; descriptions exist solely in its second text block as
+`- label: description`. The plugin's `send.ts` passes presentation and channelData
+to synchronous `prepare`; neither canonical question records nor structured
+descriptions reach it. The pinned and installed `questionGatewayRuntime` expose
+resolution/registration helpers, not a question-record reader. Thus extraction
+from the existing presentation block is necessary; there is no structured
+description source available at this boundary. The fallback text is not parsed.
+
+The existing option/guidance block is matched in canonical button order, retaining
+each label and its optional description. The combined text runs through `pollLine`
+(including every Python splitlines delimiter), then is capped at 512 characters
+excluding the `(N) ` prefix, with a final ellipsis on truncation. Label-only options
+remain unchanged below that cap. Canonical `optionValues`, typed matching, canned
+indices, zform, authorization and settlement are unchanged. Core's short question
+`header` remains absent because it appears only in fallback text, not presentation.
+Core's textual format cannot disambiguate a description containing the exact
+next option's list marker; no new structured protocol is invented here.
+
+Test-value audit skill was explicitly requested and searched again but unavailable;
+manual gate:
+
+| Contract / credible regression | Primary owner / overlap | Evidence |
+| --- | --- | --- |
+| Descriptions survive real outbound delivery; label-only options and single-message/context behavior remain intact | Existing four `send.test.ts` presentation variants now expect `Tacos: With salsa`, retaining Pizza unchanged; no duplicate transport matrix | Focused first run exposed all four old description-dropping expectations; corrected to restored behavior |
+| Canonical label and numeric replies still settle without the displayed description | Two store entry-point cases, with Gateway resolution arguments asserted; existing vote/authorization tests retained | Fail-before received `(1) Staging`, expected `(1) Staging: quick and cheap`; green resolves `Staging` for both `Staging` and `1` |
+| Description line delimiters cannot shift canned indices | Store wire → Python-equivalent splitlines → actual canned vote handling | Fail-before lost description; green exactly two lines and canned,1 resolves Production |
+| Large descriptions remain bounded and visibly truncated | Store preparation output; distinct size contract, no helper export | Fail-before `(1) Staging`; green 512-character option body ending in ellipsis |
+
+New tests against unchanged production at `3e0ad18433a9cd9cdc4cf0d6e5a89cf284b28d3f`:
+4 failed / 53 skipped. Log: task TMPDIR `zulip160-descriptions-red.log`.
+No test-only seam: `pollPresentation`/`pollOption` remain private preparation
+helpers consumed by production send. Checked preparation, button/action types,
+channelData builder, send/register, typed interception and runtime SDK callers;
+no dependency, public API, monitor, durability or external harness changes.
+Tests establish plugin rendering and canonical resolution requests, not live
+Zulip UI or Gateway session resumption. No reviewer was arranged for this final cycle.
+
+Final verification: focused 2 files / 112 tests passed; full `npm test` passed
+42 Vitest files / 1,261 tests and all 15 Node script tests. `npm run build`
+passed TypeScript, manifest consistency and 36 SDK exports; `git diff --check`
+passed. Logs: `zulip160-descriptions-{red,focused,full,build}.log` under
+`/Volumes/WorkingSpace/openclaw/tmp`, also used as `TMPDIR` for every command.
+Existing dependencies were used; no install, push, external comment,
+configuration change or deployment was performed.
 
 ## Test-value gate (manual; skill unavailable)
 

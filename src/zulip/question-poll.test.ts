@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { MessagePresentation } from "../sdk.js";
 import { createZulipClient, type ZulipEvent, type ZulipMessage } from "./client.js";
 import { durableBindings } from "./durable-bindings.js";
 import { ZulipQuestionZformStore } from "./question-zform.js";
@@ -15,7 +16,7 @@ const payload = (labels = values) => ({ channelData: { askUser: { questionId, op
   presentation: { title: "Where\n now?", blocks: [{ type: "buttons" as const,
     buttons: [1, 0].map(index => ({ label: labels[index],
       action: { type: "question" as const, questionId, optionValue: values[index] } })),
-  }] } });
+  }] as MessagePresentation["blocks"] } });
 
 let store: ZulipQuestionZformStore;
 let target: ZulipMessage;
@@ -72,6 +73,37 @@ async function answer(vote = event(), accountId = "default") {
 }
 
 describe("native poll question bindings", () => {
+  it.each(["Staging", "1"])("shows option descriptions while resolving canonical typed reply %s", async text => {
+    const input = payload();
+    input.presentation.blocks.unshift({ type: "text", text: "- Staging: quick and cheap\n- Production\n\nReply with the number or option text." });
+    const preparation = store.prepare(input, "poll")!;
+    expect(preparation.pollContent!.split("\n").slice(1)).toEqual(["(1) Staging: quick and cheap", "(2) Production"]);
+    store.register({ preparation, accountId: "default", conversation, authorizedSenderId: identity.email,
+      sourceMessageId: "9001", sourceText: preparation.pollContent!, client });
+    expect(await store.intercept({ cfg: {}, message: { accountId: "default", conversation, senderId: identity.email, text } }))
+      .toMatchObject({ status: "answered", optionValue: "Staging" });
+    expect(gateway.resolveOption).toHaveBeenCalledWith(expect.objectContaining({ optionValue: "Staging" }));
+  });
+
+  it("normalizes description splitlines before assigning canned indices", async () => {
+    const input = payload();
+    const delimiters = "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029";
+    input.presentation.blocks.unshift({ type: "text", text: `- Staging: quick${delimiters}and cheap\n- Production\n\nReply with the number or option text.` });
+    const preparation = store.prepare(input, "poll")!;
+    const lines = preparation.pollContent!.split(/\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]/u);
+    expect(lines.slice(1)).toEqual(["(1) Staging: quick and cheap", "(2) Production"]);
+    store.register({ preparation, accountId: "default", conversation, authorizedSenderId: identity.email,
+      sourceMessageId: "9001", sourceText: preparation.pollContent!, client });
+    expect(await answer()).toMatchObject({ status: "answered", optionValue: "Production" });
+  });
+
+  it("caps normalized poll option text with an ellipsis", () => {
+    const input = payload();
+    input.presentation.blocks.unshift({ type: "text", text: `- Staging: ${"x".repeat(600)}\n- Production\n\nReply with the number or option text.` });
+    const line = store.prepare(input, "poll")!.pollContent!.split("\n")[1];
+    expect(line).toBe(`(1) Staging: ${"x".repeat(502)}…`);
+  });
+
   it("preserves canned indices at Zulip 13.4's Python splitlines wire boundary", async () => {
     const delimiters = "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029";
     const input = payload([`First${delimiters}choice`, "Second"]);

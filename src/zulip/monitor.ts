@@ -2024,6 +2024,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
     };
 
     let dispatchError: unknown;
+    let dispatched = false;
     let dispatchResult:
       | {
           queuedFinal?: boolean;
@@ -2154,6 +2155,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
         }),
       );
       logChannelTurnResultDiagnostic(turnResult);
+      dispatched = turnResult.dispatched;
       dispatchResult = turnResult.dispatched ? turnResult.dispatchResult : undefined;
     } catch (err) {
       dispatchError = err;
@@ -2240,7 +2242,15 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
       }
     }
     const retryableNoDelivery = terminalError && !replyDeliveryCommitted;
-    if (terminalError) {
+    const emptyTurn = dispatched && dispatchResult?.noVisibleReplyFallbackEligible === true &&
+      !terminalError && !deliveredReply && !replyDeliveryCommitted &&
+      !dispatchResult?.observedReplyDelivery && !dispatchResult?.noVisibleReplyFallbackDelivered &&
+      !dispatchResult?.deliberateSilentTerminalReply && !dispatchResult?.deferredToActiveRun &&
+      !dispatchResult?.sendPolicyDenied && !dispatchResult?.beforeAgentRunBlocked;
+    if (emptyTurn) {
+      runtime.log?.("zulip: warning: dispatched turn completed without a visible reply or intentional silence");
+    }
+    if (terminalError || emptyTurn) {
       await statusReactions.setError();
     } else {
       await statusReactions.setDone();
@@ -2253,7 +2263,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
       return abortOutcome();
     }
     if (messageAccount.config.reactions?.clearOnFinish !== false) {
-      const terminalHoldMs = terminalError
+      const terminalHoldMs = terminalError || emptyTurn
         ? (statusReactionConfig.timing?.errorHoldMs ?? DEFAULT_TIMING.errorHoldMs)
         : (statusReactionConfig.timing?.doneHoldMs ?? DEFAULT_TIMING.doneHoldMs);
       terminalCleanupTimer = setTimeout(() => {

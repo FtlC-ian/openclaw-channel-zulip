@@ -10,6 +10,24 @@ import { zulipOnboardingAdapter } from "./onboarding.js";
 import { resolveZulipAccount } from "./zulip/accounts.js";
 
 describe("zulipPlugin", () => {
+  it.each(["default", "work"])("preserves paused settings during %s setup", (accountId) => {
+    const cfg = { channels: { zulip: { enabled: false, defaultTopic: "kept", accounts: { work: { enabled: false, name: "kept" } } } } } as OpenClawConfig;
+    const result = zulipPlugin.setup!.applyAccountConfig!({ cfg, accountId, input: { apiKey: "new", email: "bot@example.test", httpUrl: "https://example.test" } } as any);
+    expect(result.channels!.zulip).toMatchObject({ enabled: false, defaultTopic: "kept", accounts: { work: { enabled: false, name: "kept" } } });
+  });
+
+  it.each(["default", "work"])("preserves paused settings during %s onboarding", async (accountId) => {
+    const cfg = { channels: { zulip: { enabled: false, defaultTopic: "kept", accounts: { work: { enabled: false, name: "kept" } } } } } as OpenClawConfig;
+    const values = ["new", "bot@example.test", "https://example.test"];
+    const prompter = { note: async () => {}, text: async () => values.shift(), confirm: async () => false };
+    const result = await zulipOnboardingAdapter.configure({ cfg, prompter, accountOverrides: { zulip: accountId }, shouldPromptAccountIds: false } as any);
+    expect(result.cfg.channels!.zulip).toMatchObject({ enabled: false, defaultTopic: "kept", accounts: { work: { enabled: false, name: "kept" } } });
+  });
+  it("enables a newly created named account without enabling a paused channel", () => {
+    const cfg = { channels: { zulip: { enabled: false } } } as OpenClawConfig;
+    const result = zulipPlugin.setup!.applyAccountConfig!({ cfg, accountId: "new", input: { apiKey: "key", email: "bot@example.test", httpUrl: "https://example.test" } } as any);
+    expect(result.channels!.zulip).toMatchObject({ enabled: false, accounts: { new: { enabled: true } } });
+  });
   it("declares native question input so core offers ask_user on Zulip", () => {
     expect(zulipPlugin.agentPrompt).toHaveProperty("questionInputMode", "buttons");
   });

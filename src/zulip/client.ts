@@ -175,6 +175,26 @@ function prepareZulipRequestHeaders(init?: RequestInit, authHeader?: string): He
   return headers;
 }
 
+async function withZulipRequestDeadline<T>(
+  path: string,
+  init: RequestInit | undefined,
+  work: (init: RequestInit) => Promise<T>,
+): Promise<T> {
+  init?.signal?.throwIfAborted();
+  const method = (init?.method ?? "GET").toUpperCase();
+  // Polling owns its longer timeout; multipart transfers may legitimately exceed 30 seconds.
+  if ((method === "GET" && /^\/?events(?:\?|$)/.test(path)) ||
+    (method === "POST" && /^\/?user_uploads(?:\?|$)/.test(path))) return work(init ?? {});
+  const controller = new AbortController();
+  const signal = init?.signal ? AbortSignal.any([init.signal, controller.signal]) : controller.signal;
+  const timer = setTimeout(() => controller.abort(new DOMException("Zulip request timed out after 30000ms", "TimeoutError")), 30000);
+  try {
+    return await work({ ...init, signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function readZulipErrorDetails(res: Response): Promise<{ detail: string; code?: string }> {
   const contentType = res.headers.get("content-type") ?? "";
   if (contentType.includes("application/json")) {
@@ -207,10 +227,10 @@ export function createZulipClient(params: {
   const authHeader = Buffer.from(`${email}:${apiKey}`).toString("base64");
   const fetchImpl = params.fetchImpl ?? fetch;
 
-  const request = async <T>(path: string, init?: RequestInit): Promise<T> => {
+  const request = async <T>(path: string, init?: RequestInit): Promise<T> => withZulipRequestDeadline(path, init, async requestInit => {
     const url = buildZulipApiUrl(baseUrl, path);
     const headers = prepareZulipRequestHeaders(init, authHeader);
-    const res = await fetchImpl(url, { ...init, headers });
+    const res = await fetchImpl(url, { ...requestInit, headers });
     if (!res.ok) {
       const { detail, code } = await readZulipErrorDetails(res);
       const error = new Error(
@@ -222,7 +242,7 @@ export function createZulipClient(params: {
       throw error;
     }
     return (await res.json()) as T;
-  };
+  });
 
   return { baseUrl, authHeader, fetchImpl, request, log: params.log };
 }
@@ -277,19 +297,28 @@ export async function zulipRequestWithRetry<T>(
   const retryStatuses = new Set(options?.retryStatuses ?? [429, 502, 503, 504]);
   const rateLimitDelayMs = options?.rateLimitDelayMs ?? baseDelayMs;
   const method = init?.method ?? "GET";
+  const canRetryAmbiguousFailure = ["GET", "HEAD", "DELETE", "OPTIONS", "PUT"].includes(method.toUpperCase());
 
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
     init?.signal?.throwIfAborted();
     const url = buildZulipApiUrl(client.baseUrl, path);
     const headers = prepareZulipRequestHeaders(init, client.authHeader);
 
-    let res: Response;
+    let response: { res: Response; payload?: T; detail?: string; code?: string };
+    let responseReceived = false;
+    let requestSignal: AbortSignal | null | undefined;
     try {
-      res = await client.fetchImpl(url, { ...init, headers });
+      response = await withZulipRequestDeadline(path, init, async requestInit => {
+        requestSignal = requestInit.signal;
+        const res = await client.fetchImpl(url, { ...requestInit, headers });
+        responseReceived = true;
+        return res.ok ? { res, payload: (await res.json()) as T }
+          : { res, ...await readZulipErrorDetails(res) };
+      });
     } catch (err) {
       if (init?.signal?.aborted) throw err;
       const errorText = err instanceof Error ? err.message : String(err);
-      if (attempt >= maxRetries) {
+      if (responseReceived || (!canRetryAmbiguousFailure && (requestSignal?.aborted || !isConnectPhaseError(err))) || attempt >= maxRetries) {
         client.log?.failure?.({ path, method, attempt, maxRetries, error: errorText });
         throw err;
       }
@@ -301,13 +330,13 @@ export async function zulipRequestWithRetry<T>(
       continue;
     }
 
+    const { res, detail, code } = response;
     if (res.ok) {
-      return (await res.json()) as T;
+      return response.payload as T;
     }
 
     const status = res.status;
     const retryAfterMs = resolveRetryAfterMs(res);
-    const { detail, code } = await readZulipErrorDetails(res);
     const error = new Error(
       `Zulip API ${status} ${res.statusText}: ${detail || "unknown error"}`,
     ) as Error & { status?: number; retryAfterMs?: number };
@@ -349,6 +378,24 @@ export async function zulipRequestWithRetry<T>(
   }
 
   throw new Error("Zulip API request failed after retries");
+}
+
+function isConnectPhaseError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  // Undici fetch wraps connector errors in TypeError.cause; generic fetch failures are ambiguous.
+  const transportError = error instanceof TypeError && error.cause instanceof Error ? error.cause : error;
+  // Happy-eyeballs (autoSelectFamily) reports one AggregateError whose nested errors carry the
+  // per-address connect failures. It is connect-phase only if every attempt failed before connecting.
+  const nested = (transportError as Error & { errors?: unknown }).errors;
+  if (Array.isArray(nested) && nested.length > 0) return nested.every(isConnectFailure);
+  return isConnectFailure(transportError);
+}
+
+function isConnectFailure(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const { code, syscall } = error as Error & { code?: string; syscall?: string };
+  return ["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "UND_ERR_CONNECT_TIMEOUT"].includes(code ?? "") ||
+    (code === "ETIMEDOUT" && syscall === "connect");
 }
 
 export async function fetchZulipMe(client: ZulipClient): Promise<ZulipUser> {

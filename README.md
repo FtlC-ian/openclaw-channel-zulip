@@ -571,14 +571,23 @@ normalized account id, Zulip realm, bot identity, and DM conversation identity. 
 remains enforced when the global `session.dmScope` is `main`; explicit identity
 links do not merge Zulip DM sessions.
 
-A private message with more than one non-bot recipient is a group DM. Its peer
-and isolated session use the sorted, deduplicated participant user IDs (excluding
-the bot), rather than whoever spoke last. Different groups cannot share a 1:1
+A private message with more than one participant other than this bot is a group
+DM. Its peer and isolated session use the sorted, deduplicated participant user IDs
+(excluding only this bot account), rather than whoever spoke last. Other bots
+count as ordinary participants. Self is matched by user ID, with email used only
+when that ID is absent. Zulip's documented
+[`display_recipient` objects](https://zulip.com/api/get-messages#response-messages-display_recipient)
+contain `id`, `email`, `full_name`, and `is_mirror_dummy`, not `is_bot`.
+Different groups cannot share a 1:1
 session; existing 1:1 sender-based keys remain unchanged.
 
 The group destination format is `user:group:123,456` (`dm:group:123,456` is an
 alias). IDs must be positive safe integers; parsing sorts and deduplicates them
 and requires at least two. The message tool and actions accept this format.
+Explicit targets are resolved against the selected account's own bot user ID
+before routing, binding, or delivery. Including that ID does not change the group
+identity; if removing it leaves one participant, the target becomes that user's
+ordinary 1:1 target, and a self-only target is rejected.
 Replies, placeholders, progress cards, question polls and typing indicators reach
 all group participants using Zulip's private-recipient ID list. Question answers,
 reaction continuations and durable replay retain the same group identity.

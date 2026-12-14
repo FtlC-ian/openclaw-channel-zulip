@@ -24,6 +24,7 @@ import {
   normalizeZulipBaseUrl,
   removeZulipReaction,
   resolveZulipStreamId,
+  resolveZulipPrivateRecipient,
   searchZulipMessages,
   sendZulipPrivateMessage,
   sendZulipStreamMessage,
@@ -646,6 +647,9 @@ export const zulipMessageActions: ChannelMessageActionAdapter = {
         client, to, topic: threadId, accountId: account.accountId, config: account.config,
       });
       content = prependZulipRoutingNotice(content, fallback);
+      if (target.kind === "user" && target.email.startsWith("group:")) {
+        target.email = await resolveZulipPrivateRecipient(client, target.email);
+      }
       if (target.kind === "stream") {
         assertStringLength(target.stream, "stream", MAX_STRING_LENGTH);
         assertStringLength(target.topic, "topic", MAX_STRING_LENGTH);

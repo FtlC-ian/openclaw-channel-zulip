@@ -3712,20 +3712,43 @@ describe("reaction continuation ingress", () => {
     expect(sendZulipTyping).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ type: "direct", to: [123, 777] }), expect.anything());
   });
 
-  it.each(["ids", "duplicates", "bot"])("canonicalizes group DM %s at the route peer boundary", async variant => {
-    const message = makePrivateMessage(9917740 + ["ids", "duplicates", "bot"].indexOf(variant));
+  it.each(["ids", "duplicates", "bot", "id-over-email", "missing-self-id"])("canonicalizes group DM %s at the route peer boundary", async variant => {
+    const message = makePrivateMessage(9917740 + ["ids", "duplicates", "bot", "id-over-email", "missing-self-id"].indexOf(variant));
     message.display_recipient.push({ id: 777, email: "third@test", full_name: "Third" });
     if (variant === "duplicates") message.display_recipient.push(message.display_recipient[0]);
     if (variant === "bot") message.display_recipient.push({ id: 778, email: "other-bot@test", full_name: "Bot", is_bot: true } as any);
+    if (variant === "id-over-email") message.display_recipient[2].email = state.botUser.email;
+    if (variant === "missing-self-id") (message.display_recipient[1] as any).id = undefined;
     const inbound = variant === "ids" ? { ...message, display_recipient: "999,777,123,777" } : message;
     state.pollResponses = [{ events: [{ id: 1, type: "message", message: inbound }] }];
     await runMonitorOnce();
-    expect(state.core.channel.routing.resolveAgentRoute).toHaveBeenCalledWith(expect.objectContaining({ peer: { kind: "direct", id: "group:123,777" } }));
+    expect(state.core.channel.routing.resolveAgentRoute).toHaveBeenCalledWith(expect.objectContaining({ peer: { kind: "direct", id: variant === "bot" ? "group:123,777,778" : "group:123,777" } }));
     expect(fetchZulipMessagesMock).not.toHaveBeenCalled();
+  });
+
+  it("uses identical group DM peers for full objects and ID-only lists including other bots", async () => {
+    const objects = makePrivateMessage(9917750);
+    objects.display_recipient.push({ id: 777, email: "other-bot@test", full_name: "Other bot", is_bot: true } as any);
+    state.pollResponses = [{ events: [objects, { ...objects, id: 9917751, display_recipient: "999,777,123,777" }]
+      .map((message, index) => ({ id: index + 1, type: "message", message })) }];
+    state.autoAbort = false;
+    const controller = new AbortController();
+    const running = runMonitorOnce(controller);
+    try { await vi.waitFor(() => expect(state.core.channel.inbound.dispatch).toHaveBeenCalledTimes(2)); }
+    finally { controller.abort(); await running; }
+    expect(state.core.channel.routing.resolveAgentRoute.mock.calls.map(([params]) => params.peer)).toEqual([
+      { kind: "direct", id: "group:123,777" }, { kind: "direct", id: "group:123,777" },
+    ]);
+    const contexts = state.core.channel.inbound.dispatch.mock.calls.map(([params]) => params.ctxPayload);
+    expect(contexts.map(ctx => ctx.To)).toEqual(["user:group:123,777", "user:group:123,777"]);
+    expect(contexts[0].SessionKey).toBe(contexts[1].SessionKey);
   });
 
   it("sends group DM placeholders and final replies to the whole group on the wire", async () => {
     const real = await vi.importActual<typeof import("./send.js")>("./send.js");
+    const originalRequest = state.client.request.getMockImplementation()!;
+    state.client.request.mockImplementation(async (path, options) => path === "/users/me"
+      ? { result: "success", user_id: 999, email: state.botUser.email } : originalRequest(path, options));
     state.sendMessageZulip.mockImplementation(real.sendMessageZulip as any);
     state.account.config.thinkingPlaceholder = { enabled: true };
     const sends: URLSearchParams[] = [];
@@ -3740,11 +3763,13 @@ describe("reaction continuation ingress", () => {
     const message = makePrivateMessage(9917710);
     message.display_recipient.push({ id: 777, email: "third@test", full_name: "Third" });
     state.pollResponses = [{ events: [{ id: 1, type: "message", message }] }];
-    await runMonitorOnce();
-    expect(state.sendMessageZulip).toHaveBeenCalled();
-    await expect(state.sendMessageZulip.mock.results[0].value).resolves.toBeDefined();
-    expect(sends.map(body => body.get("content"))).toEqual(["Thinking…", "Final answer"]);
-    expect(sends.map(body => JSON.parse(body.get("to")!))).toEqual([[123, 777], [123, 777]]);
+    try {
+      await runMonitorOnce();
+      expect(state.sendMessageZulip).toHaveBeenCalled();
+      await expect(state.sendMessageZulip.mock.results[0].value).resolves.toBeDefined();
+      expect(sends.map(body => body.get("content"))).toEqual(["Thinking…", "Final answer"]);
+      expect(sends.map(body => JSON.parse(body.get("to")!))).toEqual([[123, 777], [123, 777]]);
+    } finally { state.client.request.mockImplementation(originalRequest); }
   });
 
   it.each(["allowlist", "disabled", "pairing"])("authorizes group DM ingress per sender under %s", async dmPolicy => {

@@ -15,6 +15,8 @@ function setup(accountId = "default") {
   const wire: Array<{ url: string; body: URLSearchParams }> = [];
   const fetchImpl = vi.fn<typeof fetch>(async (url, init) => {
     wire.push({ url: String(url), body: new URLSearchParams(String(init?.body ?? "")) });
+    if (String(url).endsWith("/users/me")) return Response.json({ result: "success", user_id: 999, email: "bot@test" });
+    if (String(url).endsWith("/users/7")) return Response.json({ result: "success", user: { user_id: 7, email: "person@test" } });
     return Response.json({ result: "success", members: [{ user_id: 7, email: "person@test" }], subscriptions: [{ stream_id: 42, name: "Engineering" }] });
   });
   const client = createZulipClient({ baseUrl: accountId === "default" ? "https://zulip.test" : "https://other.test", email: "bot@test", apiKey: "fixture", fetchImpl });
@@ -33,14 +35,24 @@ afterEach(async () => {
 describe("Zulip heartbeat transport", () => {
   it("sends group DM typing to the entire canonical recipient set", async () => {
     const subject = setup();
-    await heartbeat.sendTyping!(params("user:group:9,8,9"));
+    await heartbeat.sendTyping!(params("user:group:9,8,9,999"));
     await heartbeat.clearTyping!(params("dm:group:8,9"));
     expect(subject.typing()).toEqual([
       { op: "start", type: "direct", to: "[8,9]" },
       { op: "stop", type: "direct", to: "[8,9]" },
     ]);
-    expect(subject.wire).toHaveLength(2);
+    expect(subject.wire.filter(call => !call.url.endsWith("/users/me"))).toHaveLength(2);
   });
+  it("collapses self-inclusive group DM typing to the ordinary 1:1 route", async () => {
+    const subject = setup();
+    await heartbeat.sendTyping!(params("user:group:7,999"));
+    await heartbeat.clearTyping!(params("user:person@test"));
+    expect(subject.typing()).toEqual([
+      { op: "start", type: "direct", to: "[7]" },
+      { op: "stop", type: "direct", to: "[7]" },
+    ]);
+  });
+
   it("readiness follows registration, poll health, identity, removal, abort and replacement generations", async () => {
     expect((await heartbeat.checkReady!({ cfg })).ok).toBe(false);
     const first = setup();

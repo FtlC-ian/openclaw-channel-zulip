@@ -1,6 +1,6 @@
 import type { ChannelPlugin } from "./sdk.js";
 import { resolveZulipAccount, type ResolvedZulipAccount } from "./zulip/accounts.js";
-import { fetchZulipUsers, resolveZulipStreamId, type ZulipClient } from "./zulip/client.js";
+import { fetchZulipUsers, resolveZulipPrivateRecipient, resolveZulipStreamId, type ZulipClient } from "./zulip/client.js";
 import { getZulipConnection, type ZulipConnection, type ZulipTypingTarget } from "./zulip/connection.js";
 import { resolveZulipDestination } from "./zulip/destination.js";
 import { parseZulipGroupRecipient } from "./zulip/direct-message.js";
@@ -11,11 +11,21 @@ type Guarded = Parameters<NonNullable<Adapter["sendTypingGuarded"]>>[0];
 type Route = { version: number; lastUsed: number; target?: ZulipTypingTarget };
 const routes = new WeakMap<ZulipConnection, Map<string, Route>>();
 
-function routeFor(params: Params) {
+async function routeFor(params: Params, signal?: AbortSignal, guard?: () => void) {
   const account = resolveZulipAccount(params);
   const connection = getZulipConnection(account.accountId);
   if (!connection) return;
   const destination = resolveZulipDestination(params.to, params.threadId, account.config.defaultTopic);
+  const waitSignal = AbortSignal.any([AbortSignal.timeout(5000), ...(connection.signal ? [connection.signal] : []), ...(signal ? [signal] : [])]);
+  const client: ZulipClient = { ...connection.client, request: (path, init) => {
+    waitSignal.throwIfAborted();
+    guard?.();
+    return connection.client.request(path, { ...init, signal: waitSignal });
+  } };
+  if (destination.kind === "user" && destination.email.startsWith("group:")) {
+    if (!connection.current(params.cfg)) return;
+    destination.email = await resolveZulipPrivateRecipient(client, destination.email);
+  }
   const key = JSON.stringify(destination.kind === "user" ? { ...destination, email: destination.email.toLowerCase() } : destination);
   let accountRoutes = routes.get(connection);
   if (!accountRoutes) routes.set(connection, accountRoutes = new Map());
@@ -30,23 +40,17 @@ function routeFor(params: Params) {
     accountRoutes.set(key, route = { version: 0, lastUsed: Date.now() });
   }
   route.lastUsed = Date.now();
-  return { connection, destination, route };
+  return { connection, destination, route, client };
 }
 
 async function send(params: Params, signal?: AbortSignal, guard?: () => void) {
   signal?.throwIfAborted();
   guard?.();
-  const resolved = routeFor(params);
+  const resolved = await routeFor(params, signal, guard);
   if (!resolved) return;
-  const { connection, destination, route } = resolved;
+  const { connection, destination, route, client } = resolved;
   if (!connection.current(params.cfg) || !connection.polling) return;
   const version = route.version;
-  const waitSignal = AbortSignal.any([AbortSignal.timeout(5000), ...(connection.signal ? [connection.signal] : []), ...(signal ? [signal] : [])]);
-  const client: ZulipClient = { ...connection.client, request: (path, init) => {
-    waitSignal.throwIfAborted();
-    guard?.();
-    return connection.client.request(path, { ...init, signal: waitSignal });
-  } };
   const target = route.target ?? (destination.kind === "stream"
     ? { type: "stream" as const, streamId: await resolveZulipStreamId(client, destination.stream), topic: destination.topic }
     : { type: "direct" as const, to: parseZulipGroupRecipient(destination.email) ?? [Number((await fetchZulipUsers(client)).find(user => user.email?.toLowerCase() === destination.email.toLowerCase())?.id)] });
@@ -68,7 +72,7 @@ export const zulipHeartbeat: Adapter = {
   sendTyping: params => send(params),
   sendTypingGuarded: (params: Guarded) => send(params, params.signal, params.assertPlatformSendAuthorized),
   clearTyping: async params => {
-    const resolved = routeFor(params);
+    const resolved = await routeFor(params);
     if (!resolved) return;
     resolved.route.version++;
     if (resolved.route.target) await resolved.connection.clearCore(resolved.route.target);

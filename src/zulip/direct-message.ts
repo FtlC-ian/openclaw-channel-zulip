@@ -19,13 +19,14 @@ export function resolveZulipDirectConversation(
   const members = Array.isArray(message.display_recipient)
     ? message.display_recipient
     : typeof message.display_recipient === "string"
-      ? message.display_recipient.split(",").map(id => ({ id: Number(id), email: "", is_bot: false }))
+      ? message.display_recipient.split(",").map(id => ({ id: Number(id), email: "" }))
       : [];
-  const userIds = [...new Set(members.filter(member =>
-    String(member.id) !== bot.id &&
-    (!bot.email || member.email?.toLowerCase() !== bot.email.toLowerCase()) &&
-    !member.is_bot && Number.isSafeInteger(member.id) && member.id > 0,
-  ).map(member => member.id))].sort((a, b) => a - b);
+  const userIds = [...new Set(members.filter(member => {
+    const isSelf = member.id != null
+      ? String(member.id) === bot.id
+      : Boolean(bot.email && member.email?.toLowerCase() === bot.email.toLowerCase());
+    return !isSelf && Number.isSafeInteger(member.id) && member.id! > 0;
+  }).map(member => member.id!))].sort((a, b) => a - b);
   return {
     recipient: userIds.length > 1 ? `group:${userIds.join(",")}` : message.sender_email?.trim() || String(message.sender_id ?? ""),
     userIds: userIds.length > 1 ? userIds : [Number(message.sender_id)],

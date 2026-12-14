@@ -7,6 +7,7 @@ import { normalizeZulipMessagingTarget } from "./normalize.js";
 import { buildApprovalPendingReplyPayload } from "openclaw/plugin-sdk/approval-runtime";
 import { zulipApprovalReactions } from "./zulip/approval-reactions.js";
 import { createZulipClient } from "./zulip/client.js";
+import { resolveZulipDirectConversation } from "./zulip/direct-message.js";
 
 const approvalGateway = vi.hoisted(() => ({ resolve: vi.fn() }));
 vi.mock("openclaw/plugin-sdk/approval-gateway-runtime", () => ({ resolveApprovalOverGateway: approvalGateway.resolve }));
@@ -72,6 +73,8 @@ describe("raw destination, wire request, and explicit receipt agreement", () => 
     bodies.length = 0;
     state.debug.mockClear();
     fetchMock.mockReset().mockImplementation(async (url, init) => {
+      if (String(url).endsWith("/users/me")) return Response.json({ result: "success", user_id: 999, email: state.account.email });
+      if (String(url).endsWith("/users/8")) return Response.json({ result: "success", user: { user_id: 8, email: "alice@example.test" } });
       expect(url).toBe("https://zulip.example.test/api/v1/messages");
       expect(init?.method).toBe("POST");
       bodies.push(new URLSearchParams(String(init?.body)));
@@ -95,11 +98,35 @@ describe("raw destination, wire request, and explicit receipt agreement", () => 
     }
   });
 
+  it.each(modes.flatMap(mode => [
+    { mode, ids: [8, 999], expectedTarget: "user:alice@example.test", recipients: ["alice@example.test"] },
+    { mode, ids: [8, 9, 999], expectedTarget: "user:group:8,9", recipients: [8, 9] },
+  ]))("canonicalizes self-inclusive group DM $mode to $expectedTarget before delivery and route selection", async ({ mode, ids, expectedTarget, recipients }) => {
+    const inbound = resolveZulipDirectConversation({ id: "1", type: "private", sender_id: "8", sender_email: "alice@example.test",
+      display_recipient: ids.map(id => ({ id, email: id === 999 ? state.account.email : id === 8 ? "alice@example.test" : "other@example.test", full_name: "Recipient" })) },
+      { id: "999", email: state.account.email });
+    const explicitTarget = `user:group:${ids.join(",")}`;
+    const route = await resolveZulipOutboundSessionRoute({ cfg, agentId: "main", target: explicitTarget });
+    const inboundRoute = await resolveZulipOutboundSessionRoute({ cfg, agentId: "main", target: `user:${inbound.recipient}` });
+    expect(route).toMatchObject({ to: expectedTarget, sessionKey: inboundRoute!.sessionKey });
+    const result = await send(mode, explicitTarget);
+    expect(result.receipt.parts[0].raw).toMatchObject({ target: { kind: "chat", id: expectedTarget.slice(5) } });
+    expect(bodies).toHaveLength(mode === "multipart" ? 2 : 1);
+    expect(bodies.map(body => JSON.parse(body.get("to")!))).toEqual(bodies.map(() => recipients));
+  });
+
+  it("rejects a self-only group DM without delivery or a route", async () => {
+    await expect(send("text", "user:group:999,999")).rejects.toThrow();
+    expect(await resolveZulipOutboundSessionRoute({ cfg, agentId: "main", target: "user:group:999,999" })).toBeNull();
+    expect(bodies).toHaveLength(0);
+  });
+
   it("keeps group DM approval prompts, companions and reactions bound to the delivered message", async () => {
     const approvalCfg = { channels: { zulip: { ...cfg.channels!.zulip, apiKey: "fixture", allowFrom: ["alice@example.test"] } } } as OpenClawConfig;
     const pending = buildApprovalPendingReplyPayload({ approvalId: "group-approval", approvalSlug: "group-approval", text: "Approval required", allowedDecisions: ["allow-once", "deny"] });
     fetchMock.mockImplementation(async (url, init) => {
       const path = new URL(String(url)).pathname;
+      if (path === "/api/v1/users/me") return Response.json({ result: "success", user_id: 999, email: state.account.email });
       if (path === "/api/v1/messages") {
         bodies.push(new URLSearchParams(String(init?.body)));
         return Response.json({ result: "success", id: 100 + bodies.length });
@@ -129,22 +156,25 @@ describe("raw destination, wire request, and explicit receipt agreement", () => 
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("delivers a native group DM question poll with a group binding and individual answer authority", async () => {
+  it.each([
+    { target: "user:group:8,9,999", recipient: "group:8,9", recipients: [8, 9] },
+    { target: "user:group:8,999", recipient: "alice@example.test", recipients: ["alice@example.test"] },
+  ])("delivers a native group DM question poll with a canonical $recipient binding and individual answer authority", async ({ target, recipient, recipients }) => {
     const register = vi.spyOn(zulipQuestionZformStore, "register").mockReturnValue(true);
     const questionId = "ask_0123456789abcdef0123456789abcdef";
     state.account.config = { questions: { widget: "poll" } } as any;
     try {
-      await runWithZulipQuestionDeliveryContext({ authorizedSenderId: "alice@example.test", conversation: { kind: "dm", recipient: "group:8,9" } },
-        () => zulipMessageAdapter.send!.payload!({ cfg, to: "user:group:8,9", accountId: "default", payload: {
+      await runWithZulipQuestionDeliveryContext({ authorizedSenderId: "alice@example.test", conversation: { kind: "dm", recipient } },
+        () => zulipMessageAdapter.send!.payload!({ cfg, to: target, accountId: "default", payload: {
           channelData: { askUser: { questionId, optionValues: ["One", "Two"] } },
           presentation: { title: "Choose", blocks: [{ type: "buttons", buttons: ["One", "Two"].map(optionValue => ({ label: optionValue,
             action: { type: "question" as const, questionId, optionValue } })) }] },
         } }));
       expect(bodies).toHaveLength(1);
       expect(bodies[0].get("content")).toBe("/poll Choose\n(1) One\n(2) Two");
-      expect(JSON.parse(bodies[0].get("to")!)).toEqual([8, 9]);
-      expect(register).toHaveBeenCalledWith(expect.objectContaining({ conversation: { kind: "dm", recipient: "group:8,9" },
-        deliveryConversation: { kind: "dm", recipient: "group:8,9" }, authorizedSenderId: "alice@example.test" }));
+      expect(JSON.parse(bodies[0].get("to")!)).toEqual(recipients);
+      expect(register).toHaveBeenCalledWith(expect.objectContaining({ conversation: { kind: "dm", recipient },
+        deliveryConversation: { kind: "dm", recipient }, authorizedSenderId: "alice@example.test" }));
     } finally { register.mockRestore(); }
   });
 

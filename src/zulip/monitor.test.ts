@@ -633,10 +633,18 @@ async function pumpUntil(predicate: () => boolean | Promise<boolean>, timeoutMs 
     if (await predicate()) return;
     await vi.advanceTimersByTimeAsync(250);
   } while (performance.now() < deadline);
+  if (await predicate()) return;
   throw new Error("synthetic monitor did not reach the expected boundary");
 }
 
 describe("monitorZulipProvider", () => {
+  it("pumpUntil accepts a predicate satisfied by the last timer advance", async () => {
+    vi.useFakeTimers();
+    let ready = false;
+    setTimeout(() => { ready = true; }, 250);
+    await expect(pumpUntil(() => ready, 0)).resolves.toBeUndefined();
+  });
+
   it.each([false, true])("reports connected before polling a %s resumed queue and after an empty poll", async resumed => {
     vi.stubEnv("OPENCLAW_ALLOW_MULTI_GATEWAY", "");
     enableDurableInboundJournal();

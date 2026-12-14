@@ -30,6 +30,87 @@ function jsonResponse(body: unknown, init?: ResponseInit): Response {
   });
 }
 
+describe("ordinary request deadlines", () => {
+  const clientFor = (fetchImpl: typeof fetch) => createZulipClient({
+    baseUrl: "https://zulip.example", email: "bot@example.test", apiKey: "fixture", fetchImpl,
+  });
+  const untilAborted = (signal: AbortSignal) => new Promise<never>((_, reject) => {
+    signal.throwIfAborted();
+    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+  });
+  it.each([
+    ["direct", "headers"], ["direct", "body"], ["retry", "headers"], ["retry", "body"],
+  ])("bounds stalled %s requests at the %s stage to 30 seconds per attempt", async (path, stage) => {
+    vi.useFakeTimers();
+    try {
+      const caller = new AbortController();
+      const fetchImpl = vi.fn<typeof fetch>(async (_, init) => {
+        const stalled = () => untilAborted(init!.signal!);
+        return stage === "headers" ? stalled() : { ok: true, json: stalled } as unknown as Response;
+      });
+      const client = clientFor(fetchImpl);
+      let error: unknown;
+      const request = (path === "direct" ? client.request("/users/me", { signal: caller.signal })
+        : zulipRequestWithRetry(client, "/users/me", { signal: caller.signal }, { maxRetries: 1, baseDelayMs: 0 }))
+        .catch(value => { error = value; });
+      try {
+        await vi.advanceTimersByTimeAsync(29999);
+        expect(error).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(path === "direct" ? 1 : 30002);
+        expect(error).toMatchObject({ name: "TimeoutError" });
+        expect(fetchImpl).toHaveBeenCalledTimes(path === "direct" ? 1 : 2);
+        expect(caller.signal.aborted).toBe(false);
+      } finally { caller.abort(); await request; }
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each(["direct", "retry"])("preserves caller cancellation on the %s path without retrying", async path => {
+    const caller = new AbortController();
+    const fetchImpl = vi.fn<typeof fetch>(async (_, init) => untilAborted(init!.signal!));
+    const client = clientFor(fetchImpl);
+    const pending = path === "direct" ? client.request("/users/me", { signal: caller.signal })
+      : zulipRequestWithRetry(client, "/users/me", { signal: caller.signal }, { baseDelayMs: 0 });
+    const reason = new Error("caller stopped");
+    caller.abort(reason);
+    await expect(pending).rejects.toBe(reason);
+    expect(fetchImpl).toHaveBeenCalledOnce();
+  });
+
+  it("retries a timed out attempt with a fresh deadline and can recover", async () => {
+    vi.useFakeTimers();
+    const caller = new AbortController();
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementationOnce(async (_, init) => untilAborted(init!.signal!))
+      .mockResolvedValueOnce(jsonResponse({ result: "success" }));
+    const pending = zulipRequestWithRetry(clientFor(fetchImpl), "/users/me", { signal: caller.signal }, { baseDelayMs: 0 });
+    let result: unknown;
+    const settled = pending.then(value => { result = value; }, () => {});
+    try {
+      await vi.advanceTimersByTimeAsync(30001);
+      expect(result).toEqual({ result: "success" });
+      expect(fetchImpl).toHaveBeenCalledTimes(2);
+      expect(fetchImpl.mock.calls[1][1]!.signal!.aborted).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { caller.abort(); await settled; vi.useRealTimers(); }
+  });
+
+  it("leaves the events long-poll deadline at timeoutMs plus 15 seconds", async () => {
+    vi.useFakeTimers();
+    const caller = new AbortController();
+    const fetchImpl = vi.fn<typeof fetch>(async (_, init) => untilAborted(init!.signal!));
+    let error: unknown;
+    const pending = getZulipEventsWithRetry(clientFor(fetchImpl), { queueId: "q", lastEventId: 0, signal: caller.signal })
+      .catch(value => { error = value; });
+    try {
+      await vi.advanceTimersByTimeAsync(104999);
+      expect(error).toBeUndefined();
+      expect(fetchImpl).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(error).toMatchObject({ name: "AbortError" });
+      expect(fetchImpl).toHaveBeenCalledOnce();
+    } finally { caller.abort(); await pending; vi.useRealTimers(); }
+  });
+});
+
 describe("HTTP error fields", () => {
   it.each(["direct", "retry"])("keeps reserved server codes out of host error classification on the %s request path", async path => {
     const client = createZulipClient({ baseUrl: "https://zulip.example", email: "bot@example.test", apiKey: "fixture",

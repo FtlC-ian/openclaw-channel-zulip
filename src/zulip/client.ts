@@ -175,6 +175,24 @@ function prepareZulipRequestHeaders(init?: RequestInit, authHeader?: string): He
   return headers;
 }
 
+async function withZulipRequestDeadline<T>(
+  path: string,
+  init: RequestInit | undefined,
+  work: (init: RequestInit) => Promise<T>,
+): Promise<T> {
+  init?.signal?.throwIfAborted();
+  // Event polling owns its longer timeout, including its retry budget.
+  if (/^\/?events(?:\?|$)/.test(path)) return work(init ?? {});
+  const controller = new AbortController();
+  const signal = init?.signal ? AbortSignal.any([init.signal, controller.signal]) : controller.signal;
+  const timer = setTimeout(() => controller.abort(new DOMException("Zulip request timed out after 30000ms", "TimeoutError")), 30000);
+  try {
+    return await work({ ...init, signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function readZulipErrorDetails(res: Response): Promise<{ detail: string; code?: string }> {
   const contentType = res.headers.get("content-type") ?? "";
   if (contentType.includes("application/json")) {
@@ -207,10 +225,10 @@ export function createZulipClient(params: {
   const authHeader = Buffer.from(`${email}:${apiKey}`).toString("base64");
   const fetchImpl = params.fetchImpl ?? fetch;
 
-  const request = async <T>(path: string, init?: RequestInit): Promise<T> => {
+  const request = async <T>(path: string, init?: RequestInit): Promise<T> => withZulipRequestDeadline(path, init, async requestInit => {
     const url = buildZulipApiUrl(baseUrl, path);
     const headers = prepareZulipRequestHeaders(init, authHeader);
-    const res = await fetchImpl(url, { ...init, headers });
+    const res = await fetchImpl(url, { ...requestInit, headers });
     if (!res.ok) {
       const { detail, code } = await readZulipErrorDetails(res);
       const error = new Error(
@@ -222,7 +240,7 @@ export function createZulipClient(params: {
       throw error;
     }
     return (await res.json()) as T;
-  };
+  });
 
   return { baseUrl, authHeader, fetchImpl, request, log: params.log };
 }
@@ -283,9 +301,13 @@ export async function zulipRequestWithRetry<T>(
     const url = buildZulipApiUrl(client.baseUrl, path);
     const headers = prepareZulipRequestHeaders(init, client.authHeader);
 
-    let res: Response;
+    let response: { res: Response; payload?: T; detail?: string; code?: string };
     try {
-      res = await client.fetchImpl(url, { ...init, headers });
+      response = await withZulipRequestDeadline(path, init, async requestInit => {
+        const res = await client.fetchImpl(url, { ...requestInit, headers });
+        return res.ok ? { res, payload: (await res.json()) as T }
+          : { res, ...await readZulipErrorDetails(res) };
+      });
     } catch (err) {
       if (init?.signal?.aborted) throw err;
       const errorText = err instanceof Error ? err.message : String(err);
@@ -301,13 +323,13 @@ export async function zulipRequestWithRetry<T>(
       continue;
     }
 
+    const { res, detail, code } = response;
     if (res.ok) {
-      return (await res.json()) as T;
+      return response.payload as T;
     }
 
     const status = res.status;
     const retryAfterMs = resolveRetryAfterMs(res);
-    const { detail, code } = await readZulipErrorDetails(res);
     const error = new Error(
       `Zulip API ${status} ${res.statusText}: ${detail || "unknown error"}`,
     ) as Error & { status?: number; retryAfterMs?: number };

@@ -1306,6 +1306,10 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
     const topicHistory = !hasOpenQuestion && !isDM && shouldFetchTopicHistory(historyConfig.mode, bodyText, hasPriorSession)
       ? await fetchTopicHistory({ client, accountId: messageAccount.accountId, streamId, topic, messageId,
           botUserId: String(botUserId), botEmail, config: historyConfig,
+          isSenderAuthorized: historyMessage => groupPolicy === "open" || (groupPolicy === "allowlist" && isSenderAllowed({
+            senderEmail: historyMessage.sender_email ?? "", senderUserId: String(historyMessage.sender_id ?? ""),
+            allowFrom: effectiveGroupAllowFrom,
+          })),
           placeholderTexts: [thinkingPlaceholderText, thinkingPlaceholderConfig?.errorText ?? ""], log: message => runtime.log?.(message) })
       : undefined;
     const attachmentNote = skippedAttachments

@@ -162,16 +162,17 @@ function prepareZulipRequestHeaders(init?: RequestInit, authHeader?: string): He
   return headers;
 }
 
-export async function readZulipError(res: Response): Promise<string> {
+async function readZulipErrorDetails(res: Response): Promise<{ detail: string; code?: string }> {
   const contentType = res.headers.get("content-type") ?? "";
   if (contentType.includes("application/json")) {
     const data = (await res.json()) as ZulipApiResponse | undefined;
-    if (data?.msg) {
-      return data.msg;
-    }
-    return JSON.stringify(data);
+    return { detail: data?.msg || JSON.stringify(data), ...(typeof data?.code === "string" ? { code: data.code } : {}) };
   }
-  return await res.text();
+  return { detail: await res.text() };
+}
+
+export async function readZulipError(res: Response): Promise<string> {
+  return (await readZulipErrorDetails(res)).detail;
 }
 
 export function createZulipClient(params: {
@@ -198,10 +199,11 @@ export function createZulipClient(params: {
     const headers = prepareZulipRequestHeaders(init, authHeader);
     const res = await fetchImpl(url, { ...init, headers });
     if (!res.ok) {
-      const detail = await readZulipError(res);
+      const { detail, code } = await readZulipErrorDetails(res);
       const error = new Error(
         `Zulip API ${res.status} ${res.statusText}: ${detail || "unknown error"}`,
-      ) as Error & { status?: number; retryAfterMs?: number };
+      ) as Error & { status?: number; retryAfterMs?: number; code?: string };
+      error.code = code;
       error.status = res.status;
       error.retryAfterMs = resolveRetryAfterMs(res);
       throw error;
@@ -292,10 +294,11 @@ export async function zulipRequestWithRetry<T>(
 
     const status = res.status;
     const retryAfterMs = resolveRetryAfterMs(res);
-    const detail = await readZulipError(res);
+    const { detail, code } = await readZulipErrorDetails(res);
     const error = new Error(
       `Zulip API ${status} ${res.statusText}: ${detail || "unknown error"}`,
-    ) as Error & { status?: number; retryAfterMs?: number };
+    ) as Error & { status?: number; retryAfterMs?: number; code?: string };
+    error.code = code;
     error.status = status;
     error.retryAfterMs = retryAfterMs;
 

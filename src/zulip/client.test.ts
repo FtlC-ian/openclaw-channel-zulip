@@ -29,6 +29,15 @@ function jsonResponse(body: unknown, init?: ResponseInit): Response {
   });
 }
 
+describe("HTTP error fields", () => {
+  it.each(["direct", "retry"])("preserves queue codes, HTTP status and Retry-After on the %s request path", async path => {
+    const client = createZulipClient({ baseUrl: "https://zulip.example", email: "bot@example.test", apiKey: "fixture",
+      fetchImpl: vi.fn(async () => jsonResponse({ result: "error", code: "BAD_EVENT_QUEUE_ID", msg: "queue unavailable" }, { status: 400, headers: { "retry-after": "2" } })) });
+    const request = path === "direct" ? client.request("/events") : zulipRequestWithRetry(client, "/events");
+    await expect(request).rejects.toMatchObject({ code: "BAD_EVENT_QUEUE_ID", status: 400, retryAfterMs: 2000, message: expect.stringContaining("queue unavailable") });
+  });
+});
+
 describe("resource ID validation", () => {
   it.each(["123#", "123?x=1", "123/../456", "123%2F456", "..", " 123", "123 ", "-1", "0", "1.5", "01", "+1", "9007199254740992", ""])("rejects %j before any request", async id => {
     const request = vi.fn().mockResolvedValue({ result: "success" });

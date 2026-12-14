@@ -1,4 +1,5 @@
-import { startZulipApprovalObserver, stripLeadingZulipApprovalBotMention, zulipApprovalReactions } from "./approval-reactions.js";
+import { startZulipApprovalObserver, stripLeadingZulipApprovalBotMention, TARGET_TTL_MS, zulipApprovalReactions } from "./approval-reactions.js";
+import { resolveZulipApprovers } from "../approval-auth.js";
 import { zulipProgressCards } from "./progress-card.js";
 import { fetchTopicHistory, resolveTopicHistoryConfig, shouldFetchTopicHistory } from "./topic-history.js";
 import { startDurableBindings, durableBindings, bindingScope, type DurableRecord } from "./durable-bindings.js";
@@ -108,6 +109,7 @@ export type MonitorZulipOpts = {
 };
 
 const RECENT_MESSAGE_TTL_MS = 5 * 60_000;
+let accountCapacityWarningLogged = false;
 const RECENT_MESSAGE_MAX = 2000;
 const DEFAULT_ONCHAR_PREFIXES = [">", "!"];
 const PLACEHOLDER_DELETE_MAX_ATTEMPTS = 3;
@@ -1067,8 +1069,12 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
     }
 
     const replayedApprovalControl = options.replay && /^\/approve\s+\S+\s+(allow-once|allow-always|deny)$/u.test(approvalCommandText);
+    if (replayedApprovalControl && !resolveZulipApprovers(opts.getConfig?.() ?? cfg, account.accountId).length) {
+      runtime.log?.(`zulip: held approval control ${message.id} has no configured approvers; recognized no-op`);
+      return;
+    }
     if (replayedApprovalControl && !approvalRestorationReady) {
-      if (options.replayReceivedAt !== undefined && Date.now() - options.replayReceivedAt >= 24 * 60 * 60 * 1000) {
+      if (options.replayReceivedAt !== undefined && Date.now() - options.replayReceivedAt >= TARGET_TTL_MS) {
         runtime.log?.(`zulip: warning: expired held approval control ${message.id} after 24 hours; recognized no-op`);
         return;
       }
@@ -2285,7 +2291,8 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
     }
   })();
   const pendingReceiveCheckpoints = new Set<Promise<void>>();
-  if (listZulipAccountIds(cfg).length > 10) {
+  if (!accountCapacityWarningLogged && listZulipAccountIds(cfg).filter(accountId => resolveZulipAccount({ cfg, accountId }).enabled).length > 10) {
+    accountCapacityWarningLogged = true;
     runtime.error?.("zulip: configured accounts exceed the 10-account capacity of zulip.queue-checkpoint.v1 and zulip.reaction-triggers.v1; excess accounts may lose queue continuity or have reaction admissions rejected");
   }
   const reactionLedger = openCompatibleKeyedStore<{ keys: string[]; pendingAdmissions?: string[] }>(core.state, {
@@ -2603,7 +2610,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
                   record.id,
                   deserializeZulipDurableInboundMessage<ZulipMessage>(payload.message),
                   record.metadata,
-                  { replay: true, replayReceivedAt: record.receivedAt, releaseSlot },
+                  { replay: true, replayReceivedAt: payload.receivedAt, releaseSlot },
                 );
               } finally {
                 releaseSlot();
@@ -2810,7 +2817,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
           record.id,
           deserializeZulipDurableInboundMessage<ZulipMessage>(payload.message),
           record.metadata,
-          { replay: true, replayReceivedAt: record.receivedAt, releaseSlot },
+          { replay: true, replayReceivedAt: payload.receivedAt, releaseSlot },
         );
       } finally {
         releaseSlot();

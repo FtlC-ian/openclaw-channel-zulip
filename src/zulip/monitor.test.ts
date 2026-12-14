@@ -5910,14 +5910,20 @@ describe("reaction continuation ingress", () => {
   });
 
   describe("REAL-storage Phase A release gate", () => {
-    it("warns when eleven configured accounts exceed keyed-store capacity", async () => {
+    it("counts enabled accounts and warns only once across monitor starts above capacity", async () => {
       vi.stubEnv("OPENCLAW_ALLOW_MULTI_GATEWAY", "");
       const fixture = await realIngressFixture();
       state.core.config.channels.zulip.accounts = Object.fromEntries(["default", ...Array.from({ length: 10 }, (_, index) => `account-${index}`)].map(id => [id, {}]));
       const runtime = { log: vi.fn(), error: vi.fn(), exit: vi.fn() };
       try {
+        state.core.config.channels.zulip.accounts["account-0"].enabled = false;
+        await runMonitorOnce(undefined, runtime);
+        expect(runtime.error).not.toHaveBeenCalledWith(expect.stringContaining("10-account capacity"));
+        state.core.config.channels.zulip.accounts["account-0"].enabled = true;
+        await runMonitorOnce(undefined, runtime);
         await runMonitorOnce(undefined, runtime);
         expect(runtime.error).toHaveBeenCalledWith(expect.stringContaining("10-account capacity of zulip.queue-checkpoint.v1 and zulip.reaction-triggers.v1"));
+        expect(runtime.error.mock.calls.filter(([line]) => line.includes("10-account capacity"))).toHaveLength(1);
         for (const namespace of ["zulip.queue-checkpoint.v1", "zulip.reaction-triggers.v1"]) {
           const options = state.core.state!.openKeyedStore.mock.calls.find(([options]) => options.namespace === namespace)![0];
           const store = state.core.state!.openKeyedStore(options);
@@ -5951,7 +5957,7 @@ describe("reaction continuation ingress", () => {
       } finally { controller.abort(); getZulipEventsWithRetryMock.mockReset().mockImplementation(poll); }
     });
 
-    const prepareApprovalReplay = async (ageMs = 0) => {
+    const prepareApprovalReplay = async (ageMs = 0, eventAgeMs = ageMs) => {
       const fixture = await realIngressFixture();
       const approvalId = "9f832b3e-561c-47df-a95c-beb76511a55a";
       const sender = "user8@zlp.pubnerd.app";
@@ -5961,7 +5967,7 @@ describe("reaction continuation ingress", () => {
       state.core.channel.text.hasControlCommand.mockReturnValue(true);
       const message = { ...fixture.message(98511000), content: `/approve ${approvalId} allow-once` };
       const { fingerprintZulipDurableInboundIdentity } = await import("./durable-receive.js");
-      await fixture.raw.enqueue(fixture.id(message.id), { message, receivedAt: Date.now(), identityFingerprint: fingerprintZulipDurableInboundIdentity(testDurableIdentity()) }, { receivedAt: Date.now() - ageMs });
+      await fixture.raw.enqueue(fixture.id(message.id), { message, receivedAt: Date.now() - ageMs, identityFingerprint: fingerprintZulipDurableInboundIdentity(testDurableIdentity()) }, { receivedAt: Date.now() - eventAgeMs });
       return { ...fixture, approvalId };
     };
 
@@ -5991,21 +5997,54 @@ describe("reaction continuation ingress", () => {
       } finally { await fixture.dispose(); }
     });
 
-    it("expires held approval rows after the durable receipt age cap", async () => {
-      const fixture = await prepareApprovalReplay(24 * 60 * 60 * 1000);
+    it.each([false, true])("uses local receipt age for held approval expiry (old local receipt: %s)", async oldLocal => {
+      const fixture = await prepareApprovalReplay(oldLocal ? 24 * 60 * 60 * 1000 : 0, oldLocal ? 0 : 48 * 60 * 60 * 1000);
       const { zulipApprovalReactions } = await import("./approval-reactions.js");
       const restore = vi.spyOn(zulipApprovalReactions, "restore").mockRejectedValueOnce(new Error("approval list unavailable"));
       const runtime = { log: vi.fn(), error: vi.fn(), exit: vi.fn() };
       try {
         await runMonitorOnce(undefined, runtime);
-        expect(await fixture.raw.listPending({ limit: "all" })).toEqual([]);
-        expect(runtime.log).toHaveBeenCalledWith(expect.stringContaining("warning: expired held approval control"));
+        expect(await fixture.raw.listPending({ limit: "all" })).toHaveLength(oldLocal ? 0 : 1);
+        if (oldLocal) expect(runtime.log).toHaveBeenCalledWith(expect.stringContaining("warning: expired held approval control"));
+        else expect(runtime.log).not.toHaveBeenCalledWith(expect.stringContaining("warning: expired held approval control"));
         expect(approvalGatewayMocks.resolve).not.toHaveBeenCalled();
         expect(state.core.channel.inbound.dispatch).not.toHaveBeenCalled();
       } finally { restore.mockRestore(); await fixture.dispose(); }
     });
 
-    it("retries held approvals immediately after a late observer restoration", async () => {
+    it("holds replay when an approver is added after observer startup", async () => {
+      const fixture = await prepareApprovalReplay();
+      const live = structuredClone(state.core.config);
+      state.core.config.channels.zulip.allowFrom = [];
+      const runtime = { log: vi.fn(), error: vi.fn(), exit: vi.fn() };
+      const controller = new AbortController();
+      const { monitorZulipProvider } = await import("./monitor.js");
+      state.abortController = controller;
+      try {
+        await monitorZulipProvider({ config: state.core.config, getConfig: () => live, runtime, abortSignal: controller.signal });
+        expect(await fixture.raw.listPending({ limit: "all" })).toHaveLength(1);
+        expect(runtime.error).toHaveBeenCalledWith(expect.stringContaining("Approval restoration unavailable"));
+        expect(approvalGatewayMocks.resolve).not.toHaveBeenCalled();
+        expect(state.core.channel.inbound.dispatch).not.toHaveBeenCalled();
+      } finally { controller.abort(); await fixture.dispose(); }
+    });
+
+    it.each(["BAD_EVENT_QUEUE_ID", "OTHER_ERROR"])("handles real HTTP polling error code %s without text misclassification", async code => {
+      const poll = getZulipEventsWithRetryMock.getMockImplementation()!;
+      const actual = await vi.importActual<typeof import("./client.js")>("./client.js");
+      const client = actual.createZulipClient({ baseUrl: "https://zulip.example", email: "bot@example.test", apiKey: "fixture",
+        fetchImpl: vi.fn(async () => new Response(JSON.stringify({ result: "error", code, msg: code === "BAD_EVENT_QUEUE_ID" ? "queue unavailable" : "bad event queue in unrelated diagnostic" }), { status: 400, headers: { "content-type": "application/json" } })) });
+      const controller = new AbortController();
+      const runtime = { log: vi.fn(), error: vi.fn(() => controller.abort()), exit: vi.fn() };
+      getZulipEventsWithRetryMock.mockImplementationOnce((_client, params) => actual.getZulipEventsWithRetry(client, params))
+        .mockImplementationOnce(async () => { controller.abort(); return { result: "success", events: [] }; });
+      try {
+        await runMonitorOnce(controller, runtime);
+        expect(registerZulipQueueMock).toHaveBeenCalledTimes(code === "BAD_EVENT_QUEUE_ID" ? 2 : 1);
+      } finally { controller.abort(); getZulipEventsWithRetryMock.mockReset().mockImplementation(poll); }
+    });
+
+    it.each([false, true])("rechecks authorization after a late observer restoration (revoked: %s)", async revoked => {
       const fixture = await prepareApprovalReplay();
       const controller = new AbortController();
       state.autoAbort = false;
@@ -6023,9 +6062,11 @@ describe("reaction continuation ingress", () => {
       try {
         await vi.waitFor(() => expect(runtime.error).toHaveBeenCalledWith(expect.stringContaining("Approval restoration unavailable")));
         expect(await fixture.raw.listPending({ limit: "all" })).toHaveLength(1);
+        if (revoked) state.core.config.channels.zulip.allowFrom = [];
         hello();
         await vi.waitFor(async () => expect(await fixture.raw.listPending({ limit: "all" })).toEqual([]));
-        expect(approvalGatewayMocks.resolve).toHaveBeenCalledTimes(1);
+        expect(approvalGatewayMocks.resolve).toHaveBeenCalledTimes(revoked ? 0 : 1);
+        if (revoked) expect(runtime.log).toHaveBeenCalledWith(expect.stringContaining("recognized no-op"));
         expect(state.core.channel.inbound.dispatch).not.toHaveBeenCalled();
       } finally { controller.abort(); await running; await fixture.dispose(); }
     });

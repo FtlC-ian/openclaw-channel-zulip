@@ -6,11 +6,16 @@ authorization and must never fall through to agent dispatch. Observer readiness 
 separate from Gateway connection success. Changes preserve atomic reaction admission
 and the existing checkpoint prefix protocol.
 
-#152: no configured approvers means restoration has nothing to load. Such controls
+#152: no live configured approvers means restoration has nothing to load. Such controls
 complete as logged no-ops through the existing authorization path, rather than being
 retained for a future configuration change. Held controls expire after 24 hours
 (the approval-binding lifetime), measured from durable receipt, and complete with a
 warning; this bounds dead rows without adding a new persistent counter or schema.
+Expiry uses the persisted payload's local `receivedAt`, not the ingress record's
+Zulip event timestamp. Both initial replay and delayed retry use that same clock.
+An observer skipped at startup is not restoration-ready: adding approvers before
+replay retains the control until bindings are actually restored. Removing all
+approvers before evaluation completes the row as a logged no-op.
 
 #155: successful observer restoration notifies the monitor even after the initial
 readiness promise settled false. Existing held-row backoff is woken immediately.
@@ -19,13 +24,15 @@ readiness promise settled false. Existing held-row backoff is woken immediately.
 finally path schedules a durably pending reaction even if finalization rejects.
 
 #153: keep the 10-account store size and log both affected namespaces and the
-impact when configured accounts exceed it. Checkpoint failures include account,
+impact once per process when enabled accounts exceed it. Checkpoint failures include account,
 namespace and capacity. Dynamic sizing was rejected: the pinned SDK's real keyed
 store rejects reopening a namespace with changed options (observed error:
 `plugin state namespace zulip.reaction-triggers.v1 for zulip was reopened with incompatible options`).
 Changing capacity as accounts are added therefore needs a deliberate store migration,
 not this release's small follow-up. Legacy bad-queue text matching is restricted to
-the polling request and cannot override a structured error code.
+the polling request and cannot override a structured error code. Both direct and
+retrying HTTP clients preserve JSON error codes alongside HTTP status and
+Retry-After; no untrusted response fields are copied wholesale onto Error.
 
 ## Regression evidence / test value
 
@@ -52,3 +59,46 @@ Verification: all 42 Vitest files / 1,354 tests passed; all 15 script tests pass
 TypeScript build, manifest check, SDK export check and `git diff --check` passed.
 Focused fail-before and pass-after logs are in
 `/Volumes/WorkingSpace/openclaw/tmp/bugs-b-all-{before,after}.log`.
+
+## Review cycle 2
+
+Constraints before editing: retain ingress ownership/prefix completion and current
+authorization; event time remains the journal ordering timestamp, while local
+receipt is the held-control expiry clock. No schema/store-option changes, new
+test-only production seams, installs, remote writes or public signature changes.
+The exported `readZulipError` string contract is retained; the shared binding TTL
+is exported for the monitor rather than duplicated.
+
+Test-value evidence by logical contract:
+- Local receipt expiry: real SDK ingress monitor fixture owns pending/completed
+  outcomes with old event/new receipt and new event/old receipt. Replaces the
+  previous ambiguous expiry fixture; both reject accidental agent/resolver work.
+- Live approvers: monitor with distinct startup/live configs owns added-approver
+  retention; existing no-approver coverage owns logged completion. Late observer
+  wake also covers revocation before wake, independently proving no resolution.
+- HTTP queue classification: real non-2xx Response -> actual client/retry/polling
+  -> monitor queue registration proves code-only replacement and conflicting-text
+  rejection. Existing thrown/text cases retain legacy compatibility coverage.
+  Client-boundary direct/retry cases additionally own status/Retry-After retention.
+- Capacity: existing real keyed-store limit case now checks disabled-account
+  exclusion and once-per-process warning across monitor starts; it still proves
+  entry 11 rejection without eviction. No reset-only production seam was added.
+
+Checked callers of observer readiness, approver resolution, error reading, replay
+receipt propagation and binding TTL. Internal error parsing is shared by both
+production request paths; `readZulipError` remains compatible for external users.
+The test-value-audit skill remains unavailable in the installed catalog; this
+contract audit is evidence for the parent-owned review gate, not review approval.
+
+Against unchanged production SHA `7594d81b5f8155911a2595b23a087531d2601738`,
+focused regressions produced **5 failed / 325 skipped**: recent local receipt was
+completed (expected pending 1, got 0); old local receipt retained (expected 0,
+got 1); added approver settled (expected pending 1, got 0); BAD_EVENT_QUEUE_ID
+registered once (expected twice); OTHER_ERROR registered twice (expected once).
+Log: `/Volumes/WorkingSpace/openclaw/tmp/bugs-b-cycle2-before.log`.
+
+Verification: all 42 Vitest files / 1,361 tests, all 15 script tests, TypeScript
+build, manifest check, SDK export check and `git diff --check` passed. Logs:
+`/Volumes/WorkingSpace/openclaw/tmp/bugs-b-cycle2-{full,build}.log`.
+An initial full run exposed an unconsumed one-shot polling mock in the new HTTP
+case; cleanup now resets that mock so subsequent observer tests remain isolated.

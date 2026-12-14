@@ -672,10 +672,16 @@ export class ZulipQuestionZformStore {
     };
     this.bindings.set(binding.nonce, binding);
     if (!binding.poll) binding.durableReady = durableBindings.claim(`question:${accountId}:${binding.nonce}`, { kind: "question", accountId, scope: bindingScope(params.client), messageId: sourceMessageId, id: binding.questionId, nonce: binding.nonce, conversation: binding.conversation, senderHash: params.restoredRecord?.senderHash ?? bindingHash(senderId), optionHashes: params.restoredRecord?.optionHashes ?? binding.optionValues.map(value => bindingHash(value.trim().toLowerCase())), expiresAt: binding.expiresAt }, params.restoredRecord?.generation).then(record => { binding.durable = record; });
-    binding.cleanupTimer = setTimeout(() => {
-      if (binding.terminal || binding.resolving) return;
+    const expire = () => {
+      if (binding.terminal) return;
+      if (binding.resolving) {
+        binding.cleanupTimer = setTimeout(expire, 1_000);
+        binding.cleanupTimer.unref?.();
+        return;
+      }
       this.expireBinding(binding);
-    }, Math.max(0, binding.expiresAt - Date.now()));
+    };
+    binding.cleanupTimer = setTimeout(expire, Math.max(0, binding.expiresAt - Date.now()));
     binding.cleanupTimer.unref?.();
     try {
       questionGatewayRuntime.registerChannelDelivery({
@@ -855,7 +861,7 @@ export class ZulipQuestionZformStore {
     const text = (message.coreText ?? stripExpectedBotMention(message.text, message.expectedBotMention)).trim();
     const index = /^\d+$/u.test(text) ? Number(text) - 1 : -1;
     return this.identityBindings(message).find(binding =>
-      !binding.coreFinalized && (binding.terminal || binding.expiresAt > Date.now()) &&
+      !binding.coreFinalized &&
       ((index >= 0 && Boolean(binding.optionValues[index])) || binding.optionValues.some(value =>
         value.trim().toLowerCase() === (binding.restored ? bindingHash(text.toLowerCase()) : text.toLowerCase()))));
   }
@@ -946,7 +952,7 @@ export class ZulipQuestionZformStore {
         clientDisplayName: `Zulip question (${params.message.senderId})`,
       });
       const result = await (binding.poll ? boundedPollOperation(params.abortSignal, resolve) : resolve());
-      if (result.status === "answered" || result.status === "already-terminal") binding.coreFinalized = true;
+      if (result.status === "already-terminal" || (result.status === "answered" && (binding.restored || result.optionValue === optionValue))) binding.coreFinalized = true;
       if (result.status === "already-terminal") {
         this.markTerminal(binding);
         void this.updatePoll(binding, "That question is no longer active.");
@@ -1049,7 +1055,7 @@ export class ZulipQuestionZformStore {
         clientDisplayName: `Zulip question (${params.message.senderId})`,
       });
       const result = await (binding.poll ? boundedPollOperation(params.abortSignal, resolve) : resolve());
-      if (result.status === "answered" || result.status === "already-terminal") binding.coreFinalized = true;
+      if (result.status === "already-terminal" || (result.status === "answered" && (binding.restored || result.optionValue === optionValue))) binding.coreFinalized = true;
       if (result.status === "already-terminal") {
         this.markTerminal(binding);
         void this.updatePoll(binding, "That question is no longer active.");

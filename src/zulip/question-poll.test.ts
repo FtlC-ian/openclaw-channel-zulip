@@ -80,6 +80,47 @@ async function answer(vote = event(), accountId = "default") {
 }
 
 describe("native poll question bindings", () => {
+  it.each(["control", "typed"])("holds a core choice after a mismatched answered %s settlement", async path => {
+    const preparation = register();
+    gateway.resolveOption.mockResolvedValueOnce({ status: "answered", questionId, optionValue: "wrong" });
+    const base = { accountId: "default", conversation, senderId: identity.email };
+    expect(await store.intercept({ cfg: {}, message: { ...base, text: path === "control" ? `ocq1:${preparation.nonce}:0` : "Staging" } })).toMatchObject({ status: "rejected" });
+    const dist = new URL("../../node_modules/openclaw/dist/", import.meta.url);
+    const bundle = (await readdir(dist)).find(name => /^gateway-question-[A-Za-z0-9_-]+\.mjs$/u.test(name) && !name.includes("dispatch"))!;
+    const core = await import(/* @vite-ignore */ new URL(bundle, dist).href);
+    expect(core.c([{ id: "q", options: values.map(label => ({ label })), isOther: true }], "Staging"))
+      .toEqual({ answers: { q: { answers: ["Staging"] } } });
+    const message = { ...base, text: "Staging", html: '<ol start="10"><li>Staging</li></ol>' };
+    expect(store.recognizes(message)).toBe(true);
+    expect(await store.intercept({ cfg: {}, message })).toMatchObject({ status: "rejected", feedback: expect.stringMatching(/rephrase/iu) });
+    await gateway.registerChannelDelivery.mock.calls[0][0].finalize("Answered");
+    expect(store.recognizes(message)).toBe(false);
+  });
+
+  it("holds a core choice across expiry while resolution is pending and reschedules expiry", async () => {
+    vi.useFakeTimers();
+    register();
+    let finish!: () => void;
+    gateway.resolveOption.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve({ status: "denied" }); }));
+    const pending = answer();
+    await vi.advanceTimersByTimeAsync(0);
+    vi.setSystemTime(Date.now() + 60 * 60 * 1000);
+    const dist = new URL("../../node_modules/openclaw/dist/", import.meta.url);
+    const bundle = (await readdir(dist)).find(name => /^gateway-question-[A-Za-z0-9_-]+\.mjs$/u.test(name) && !name.includes("dispatch"))!;
+    const core = await import(/* @vite-ignore */ new URL(bundle, dist).href);
+    expect(core.c([{ id: "q", options: values.map(label => ({ label })), isOther: true }], "2"))
+      .toEqual({ answers: { q: { answers: ["Production"] } } });
+    const message = { accountId: "default", conversation, senderId: identity.email, text: "2" };
+    expect(store.recognizes(message)).toBe(true);
+    expect(await store.intercept({ cfg: {}, message })).toMatchObject({ status: "rejected" });
+    const timersBefore = vi.getTimerCount();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(vi.getTimerCount()).toBe(timersBefore);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(vi.getTimerCount()).toBe(timersBefore);
+    finish();
+    await pending;
+  });
   it.each(["multiple", "ordered", "expired", "terminal-zform", "expired-ordered", "expired-disagreement"])("holds unsafe core-parser pass-through: %s", async mode => {
     const input = payload();
     if (mode === "terminal-zform") {

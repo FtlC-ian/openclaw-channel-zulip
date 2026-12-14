@@ -698,6 +698,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
 
   let stopApprovalObserver = () => {};
   let approvalRestorationReady = false;
+  const heldApprovalReplayIds = new Set<string>();
 
   const activeMessageTasks = new Set<Promise<void>>();
   let inFlightMessages = 0;
@@ -850,6 +851,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
       questionVote?: boolean;
       streamDecision?: InboundStreamDecision;
       replay?: boolean;
+      replayReceivedAt?: number;
       acceptInbound?: () => Promise<InboundAdmission>;
       preserveOnly?: boolean;
       releaseSlot?: () => void;
@@ -1065,7 +1067,14 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
     }
 
     const replayedApprovalControl = options.replay && /^\/approve\s+\S+\s+(allow-once|allow-always|deny)$/u.test(approvalCommandText);
-    if (replayedApprovalControl && !approvalRestorationReady) throw new Error("Approval restoration unavailable; retain replayed control for retry");
+    if (replayedApprovalControl && !approvalRestorationReady) {
+      if (options.replayReceivedAt !== undefined && Date.now() - options.replayReceivedAt >= 24 * 60 * 60 * 1000) {
+        runtime.log?.(`zulip: warning: expired held approval control ${message.id} after 24 hours; recognized no-op`);
+        return;
+      }
+      heldApprovalReplayIds.add(createZulipDurableInboundMessageId({ identity: durableInboundIdentity, accountId: account.accountId, messageId: String(message.id) }));
+      throw new Error("Approval restoration unavailable; retain replayed control for retry");
+    }
     const isApprovalControl = replayedApprovalControl || zulipApprovalReactions.recognizesCommand({
       accountId: account.accountId, text: approvalCommandText, botUserId: String(botUserId), botEmail,
     });
@@ -2402,6 +2411,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
     options: {
       replay?: boolean;
       streamDecision?: InboundStreamDecision;
+      replayReceivedAt?: number;
       acceptInbound?: () => Promise<InboundAdmission>;
       durableAccepted?: () => boolean;
       releaseSlot?: () => void;
@@ -2412,6 +2422,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
         skipRecentDedupe: options.replay,
         replay: options.replay,
         streamDecision: options.streamDecision,
+        replayReceivedAt: options.replayReceivedAt,
         acceptInbound: options.acceptInbound,
         releaseSlot: options.releaseSlot,
       });
@@ -2589,7 +2600,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
                   record.id,
                   deserializeZulipDurableInboundMessage<ZulipMessage>(payload.message),
                   record.metadata,
-                  { replay: true, releaseSlot },
+                  { replay: true, replayReceivedAt: record.receivedAt, releaseSlot },
                 );
               } finally {
                 releaseSlot();
@@ -2610,6 +2621,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
             }
           }
           deferredDurableReplayIds.delete(durableId);
+          heldApprovalReplayIds.delete(durableId);
           deferredDurableCompletionIds.delete(durableId);
           deferredDurableHandledIds.delete(durableId);
           deferredDurableRetryState.delete(durableId);
@@ -2792,10 +2804,13 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
           record.id,
           deserializeZulipDurableInboundMessage<ZulipMessage>(payload.message),
           record.metadata,
-          { replay: true, releaseSlot },
+          { replay: true, replayReceivedAt: record.receivedAt, releaseSlot },
         );
       } finally {
         releaseSlot();
+      }
+      if (disposition === "pending-delivery" && heldApprovalReplayIds.has(record.id)) {
+        schedulePendingDurableReplay(record.id);
       }
       if (
         disposition === "pending-completion" ||

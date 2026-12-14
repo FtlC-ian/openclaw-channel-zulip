@@ -83,7 +83,8 @@ export function stripLeadingZulipApprovalBotMention(text: string, bot: { userId?
 }
 
 export async function startZulipApprovalObserver(params: { cfg: OpenClawConfig; accountId: string; zulipClient?: ZulipClient; abortSignal?: AbortSignal; onError: (error: unknown) => void }): Promise<(() => void) & { restorationReady: Promise<boolean> }> {
-  if (!resolveZulipApprovers(params.cfg, params.accountId).length || params.abortSignal?.aborted) return Object.assign(() => {}, { restorationReady: Promise.resolve(false) });
+  if (params.abortSignal?.aborted) return Object.assign(() => {}, { restorationReady: Promise.resolve(false) });
+  if (!resolveZulipApprovers(params.cfg, params.accountId).length) return Object.assign(() => {}, { restorationReady: Promise.resolve(true) });
   const { createOperatorApprovalsGatewayClient, startGatewayClientWhenEventLoopReady } = await import("openclaw/plugin-sdk/gateway-runtime");
   let settle!: (ready: boolean) => void;
   const restorationReady = new Promise<boolean>(resolve => { settle = resolve; });

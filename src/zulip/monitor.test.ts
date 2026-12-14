@@ -5909,7 +5909,7 @@ describe("reaction continuation ingress", () => {
   });
 
   describe("REAL-storage Phase A release gate", () => {
-    const prepareApprovalReplay = async () => {
+    const prepareApprovalReplay = async (ageMs = 0) => {
       const fixture = await realIngressFixture();
       const approvalId = "9f832b3e-561c-47df-a95c-beb76511a55a";
       const sender = "user8@zlp.pubnerd.app";
@@ -5919,9 +5919,36 @@ describe("reaction continuation ingress", () => {
       state.core.channel.text.hasControlCommand.mockReturnValue(true);
       const message = { ...fixture.message(98511000), content: `/approve ${approvalId} allow-once` };
       const { fingerprintZulipDurableInboundIdentity } = await import("./durable-receive.js");
-      await fixture.raw.enqueue(fixture.id(message.id), { message, receivedAt: Date.now(), identityFingerprint: fingerprintZulipDurableInboundIdentity(testDurableIdentity()) });
+      await fixture.raw.enqueue(fixture.id(message.id), { message, receivedAt: Date.now(), identityFingerprint: fingerprintZulipDurableInboundIdentity(testDurableIdentity()) }, { receivedAt: Date.now() - ageMs });
       return { ...fixture, approvalId };
     };
+
+    it("completes replayed approvals as logged no-ops when no approvers are configured", async () => {
+      const fixture = await prepareApprovalReplay();
+      state.core.config.channels.zulip.allowFrom = [];
+      const runtime = { log: vi.fn(), error: vi.fn(), exit: vi.fn() };
+      try {
+        await runMonitorOnce(undefined, runtime);
+        expect(await fixture.raw.listPending({ limit: "all" })).toEqual([]);
+        expect(runtime.log).toHaveBeenCalledWith(expect.stringContaining("recognized no-op"));
+        expect(approvalGatewayMocks.resolve).not.toHaveBeenCalled();
+        expect(state.core.channel.inbound.dispatch).not.toHaveBeenCalled();
+      } finally { await fixture.dispose(); }
+    });
+
+    it("expires held approval rows after the durable receipt age cap", async () => {
+      const fixture = await prepareApprovalReplay(24 * 60 * 60 * 1000);
+      const { zulipApprovalReactions } = await import("./approval-reactions.js");
+      const restore = vi.spyOn(zulipApprovalReactions, "restore").mockRejectedValueOnce(new Error("approval list unavailable"));
+      const runtime = { log: vi.fn(), error: vi.fn(), exit: vi.fn() };
+      try {
+        await runMonitorOnce(undefined, runtime);
+        expect(await fixture.raw.listPending({ limit: "all" })).toEqual([]);
+        expect(runtime.log).toHaveBeenCalledWith(expect.stringContaining("warning: expired held approval control"));
+        expect(approvalGatewayMocks.resolve).not.toHaveBeenCalled();
+        expect(state.core.channel.inbound.dispatch).not.toHaveBeenCalled();
+      } finally { restore.mockRestore(); await fixture.dispose(); }
+    });
 
     it.each(["failure", "timeout", "abort"])("retains replayed approval controls when observer restoration ends in %s", async mode => {
       const fixture = await prepareApprovalReplay();

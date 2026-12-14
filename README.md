@@ -643,6 +643,10 @@ does not reset it. Ask explicitly about earlier discussion after compaction.
 
 Only the exact current stream id and topic are queried with this account's Zulip
 credentials. Returned records are independently checked for matching scope.
+Only senders authorized by the triggering message's effective group allowlist
+(groupAllowFrom, falling back to allowFrom), plus the bot's own messages, are
+included. groupPolicy "open" permits everyone; unauthorized senders are omitted
+entirely, not redacted. Pairing-store approvals do not widen history access.
 Selection is newest first, strictly before the triggering message, within the
 age window. At most 2 × maxMessages + 1 records are fetched (maximum 201), so
 widget-heavy topics can yield fewer than maxMessages. Missing/future timestamps

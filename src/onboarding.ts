@@ -92,7 +92,7 @@ export const zulipOnboardingAdapter: ChannelSetupWizardAdapter = {
             ...next.channels,
             zulip: {
               ...zulipSection,
-              enabled: true,
+              enabled: zulipSection.enabled ?? true,
             },
           },
         };
@@ -172,7 +172,7 @@ export const zulipOnboardingAdapter: ChannelSetupWizardAdapter = {
             ...next.channels,
             zulip: {
               ...zulipSection,
-              enabled: true,
+              enabled: zulipSection.enabled ?? true,
               ...(apiKey ? { apiKey } : {}),
               ...(email ? { email } : {}),
               ...(baseUrl ? { url: baseUrl } : {}),
@@ -186,12 +186,12 @@ export const zulipOnboardingAdapter: ChannelSetupWizardAdapter = {
             ...next.channels,
             zulip: {
               ...zulipSection,
-              enabled: true,
+              enabled: zulipSection.enabled ?? true,
               accounts: {
                 ...zulipAccounts,
                 [accountId]: {
                   ...zulipAccounts[accountId],
-                  enabled: zulipAccounts[accountId]?.enabled ?? true,
+                  ...(zulipAccounts[accountId] ? {} : { enabled: true }),
                   ...(apiKey ? { apiKey } : {}),
                   ...(email ? { email } : {}),
                   ...(baseUrl ? { url: baseUrl } : {}),

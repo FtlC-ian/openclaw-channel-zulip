@@ -2,6 +2,8 @@ import type { OpenClawConfig } from "./sdk.js";
 import { afterEach, describe, expect, it, vi, type Mock } from "vitest";
 import * as accounts from "./zulip/accounts.js";
 import * as client from "./zulip/client.js";
+import { setZulipRuntime } from "./runtime.js";
+import { convertMarkdownTables } from "openclaw/plugin-sdk/text-chunking";
 import {
   advertiseZulipActions,
   splitStreamTarget,
@@ -135,6 +137,7 @@ async function expectRejectedWithoutFetch(
 
 describe("gated-off action tier defaults", () => {
   it("sends a group DM action to all canonical recipient IDs", async () => {
+    setZulipRuntime({ channel: { text: { resolveMarkdownTableMode: () => "bullets", convertMarkdownTables } } } as any);
     const fetchImpl = vi.fn<typeof fetch>(async url => jsonResponse(String(url).endsWith("/users/me")
       ? { result: "success", user_id: 999, email: "bot@example.test" } : { result: "success", id: 77 }));
     await runAction("send", { to: "dm:group:9,8,9,999", message: "Group answer" }, { fetchImpl });
@@ -713,6 +716,16 @@ describe("stream administration actions", () => {
 });
 
 describe("reachable action routes", () => {
+  it("converts message-tool tables using the account table mode before sending", async () => {
+    const resolveMarkdownTableMode = vi.fn(() => "bullets");
+    setZulipRuntime({ channel: { text: { resolveMarkdownTableMode, convertMarkdownTables } } } as any);
+    const table = "| Name | Value |\n| --- | --- |\n| A | B |";
+    const { fetchImpl } = await runAction("send", { to: "stream:42:topic", message: table });
+    const body = new URLSearchParams(String(fetchImpl.mock.calls[0]?.[1]?.body));
+    expect(body.get("content")).toBe(convertMarkdownTables(table, "bullets"));
+    expect(body.get("content")).not.toBe(table);
+    expect(resolveMarkdownTableMode).toHaveBeenCalledWith({ cfg, channel: "zulip", accountId: "default" });
+  });
   it.each([
     { to: "stream:42", threadId: undefined, expected: "Bot replies" },
     { to: "stream:42", threadId: "", expected: "" },

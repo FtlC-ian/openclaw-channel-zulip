@@ -1272,6 +1272,35 @@ describe("reaction continuation ingress", () => {
     expect(state.core.system.enqueueSystemEvent).not.toHaveBeenCalled();
   });
 
+  it.each(["restricted", "fallback", "open", "wildcard", "empty"] as const)("filters history using effective group authorization: %s", async policy => {
+    state.account.config.topicHistory = { mode: "always" };
+    state.account.config.groupPolicy = policy === "open" || policy === "empty" ? "open" : "allowlist";
+    state.account.config.allowFrom = policy === "fallback" ? ["8", "allowed@example.test"] : [];
+    state.account.config.groupAllowFrom = policy === "fallback" || policy === "empty" ? []
+      : policy === "wildcard" ? ["*"] : ["8", "allowed@example.test"];
+    const inbound = makeChannelMessage(9120090 + ["restricted", "fallback", "open", "wildcard", "empty"].indexOf(policy));
+    inbound.sender_id = 8;
+    const history = (id: number, sender_id: string, sender_email: string, content: string) => ({
+      ...inbound, id: String(id), sender_id, sender_email, sender_full_name: sender_email, content, timestamp: Math.floor(Date.now() / 1000) - 10,
+    });
+    fetchZulipMessagesMock.mockResolvedValue([
+      history(9120080, "8", "changed@example.test", "allowed by ID"),
+      history(9120081, "77", "ALLOWED@example.test", "allowed by email"),
+      history(9120082, "66", "outsider@example.test", "outsider history"),
+      history(9120083, "999", state.account.email, "ordinary bot reply"),
+    ]);
+    state.pollResponses = [{ result: "success", events: [{ id: 1, type: "message", message: inbound }] }];
+    await runMonitorOnce();
+    const context = state.core.channel.inbound.buildContext.mock.results[0].value;
+    expect(context.BodyForAgent).toContain("ordinary bot reply");
+    expect(context.BodyForAgent).toContain("allowed by ID");
+    expect(context.BodyForAgent).toContain("allowed by email");
+    if (policy === "restricted" || policy === "fallback") {
+      expect(context.BodyForAgent).not.toContain("outsider history");
+      expect(context.BodyForAgent).not.toContain("outsider@example.test");
+    } else expect(context.BodyForAgent).toContain("outsider history");
+  });
+
   it.each(["always", "on-demand"] as const)("injects live history into BodyForAgent in %s mode without changing command input", async mode => {
     state.account.config.topicHistory = { mode };
     const inbound = makeChannelMessage(mode === "always" ? 9120001 : 9120002);
@@ -1338,6 +1367,11 @@ describe("reaction continuation ingress", () => {
     expect(state.core.channel.inbound.dispatch).toHaveBeenCalledOnce();
     expect(state.core.channel.inbound.buildContext.mock.results[0].value.BodyForAgent).not.toContain("Untrusted quoted");
     expect(fetchZulipMessagesMock).toHaveBeenCalledTimes(["off", "dm", "prior"].includes(condition) ? 0 : 1);
+    if (condition === "off") {
+      const context = state.core.channel.inbound.buildContext.mock.results[0].value;
+      expect(context).toMatchObject({ BodyForAgent: inbound.content, RawBody: inbound.content, CommandBody: inbound.content });
+      expect(state.core.channel.inbound.dispatch).toHaveBeenCalledWith(expect.objectContaining({ ctxPayload: context }));
+    }
   });
 
   it("emits bounded channel-turn lifecycle and result diagnostics", async () => {
@@ -2130,7 +2164,7 @@ describe("reaction continuation ingress", () => {
       await zulipHeartbeat.sendTyping!(target);
       await zulipHeartbeat.clearTyping!(target);
       expect(typing).toHaveBeenCalledTimes(1);
-      return {};
+      return { deliberateSilentTerminalReply: true };
     });
     state.pollResponses = [{ result: "success", events: [{ id: 1, type: "message", message }] }];
     const running = runMonitorOnce();
@@ -2164,6 +2198,7 @@ describe("reaction continuation ingress", () => {
         await new Promise((resolve) => setTimeout(resolve, 1));
         await replyOptions.onCompactionEnd?.();
         await new Promise((resolve) => setTimeout(resolve, 1));
+        return { deliberateSilentTerminalReply: true };
       },
     );
     state.pollResponses = [
@@ -2651,6 +2686,7 @@ describe("reaction continuation ingress", () => {
   });
 
   it("adds the configured success reaction after a silent turn", async () => {
+    state.core.channel.reply.dispatchReplyWithBufferedBlockDispatcher.mockResolvedValueOnce({ deliberateSilentTerminalReply: true } as any);
     state.account.config.reactions = {
       enabled: true,
       clearOnFinish: false,
@@ -2665,6 +2701,43 @@ describe("reaction continuation ingress", () => {
       messageId: "4010",
       emojiName: "check",
     });
+  });
+
+  it("warns without posting when a dispatched turn produces no visible output", async () => {
+    state.account.config.reactions = { enabled: true, clearOnFinish: false, onStart: "", onSuccess: "check", onError: "warning" };
+    state.core.channel.reply.dispatchReplyWithBufferedBlockDispatcher.mockResolvedValueOnce({ counts: { tool: 0, block: 0, final: 0 }, noVisibleReplyFallbackEligible: true } as any);
+    state.pollResponses = [{ result: "success", events: [{ id: 1, type: "message", message: makeChannelMessage(48100) }] }];
+    await runMonitorOnce();
+    expect(state.addZulipReaction).toHaveBeenCalledWith(state.client, { messageId: "48100", emojiName: "warning" });
+    expect(state.addZulipReaction).not.toHaveBeenCalledWith(state.client, { messageId: "48100", emojiName: "check" });
+    expect(state.sendMessageZulip).not.toHaveBeenCalled();
+  });
+
+  it("keeps the done reaction when a pending continuation has no host fallback eligibility signal", async () => {
+    state.account.config.reactions = { enabled: true, clearOnFinish: false, onStart: "", onSuccess: "check", onError: "warning" };
+    state.core.channel.reply.dispatchReplyWithBufferedBlockDispatcher.mockResolvedValueOnce({ counts: { tool: 0, block: 0, final: 0 } } as any);
+    state.pollResponses = [{ result: "success", events: [{ id: 1, type: "message", message: makeChannelMessage(48200) }] }];
+    await runMonitorOnce();
+    expect(state.addZulipReaction).toHaveBeenCalledWith(state.client, { messageId: "48200", emojiName: "check" });
+    expect(state.addZulipReaction).not.toHaveBeenCalledWith(state.client, { messageId: "48200", emojiName: "warning" });
+  });
+
+  it.each([
+    { id: 48101, result: { deliberateSilentTerminalReply: true } },
+    { id: 48102, result: { observedReplyDelivery: true } },
+    { id: 48103, result: { noVisibleReplyFallbackDelivered: true } },
+    { id: 48104, result: { deferredToActiveRun: "followup" } },
+    { id: 48105, result: { settledReceipt: { anyVisibleDelivered: true } } },
+    { id: 48106, result: {} },
+    { id: 48107, result: { observedReplyDelivery: true, noVisibleReplyFallbackEligible: true } },
+    { id: 48108, result: { deliberateSilentTerminalReply: true, noVisibleReplyFallbackEligible: true } },
+  ])("does not warn for a non-empty or intentionally silent host outcome: $result", async ({ id, result }) => {
+    state.account.config.reactions = { enabled: true, clearOnFinish: false, onStart: "", onSuccess: "check", onError: "warning" };
+    state.core.channel.reply.dispatchReplyWithBufferedBlockDispatcher.mockResolvedValueOnce(result as any);
+    state.pollResponses = [{ result: "success", events: [{ id: 1, type: "message", message: makeChannelMessage(id) }] }];
+    await runMonitorOnce();
+    expect(state.addZulipReaction).toHaveBeenCalledWith(state.client, { messageId: String(id), emojiName: "check" });
+    expect(state.addZulipReaction).not.toHaveBeenCalledWith(state.client, { messageId: String(id), emojiName: "warning" });
   });
 
   it("removes the placeholder before a presentation-only reply", async () => {
@@ -6121,7 +6194,13 @@ describe("reaction continuation ingress", () => {
         registrationFingerprint: fingerprintZulipQueueRegistration({ eventTypes: ["message", "reaction"] }), queueId: "expired", lastEventId: 200 });
       const controller = new AbortController();
       getZulipEventsWithRetryMock.mockImplementationOnce(async () => {
-        if (form === "thrown") throw Object.assign(new Error("BAD_EVENT_QUEUE_ID"), { code: "BAD_EVENT_QUEUE_ID" });
+        if (form === "thrown") {
+          const actual = await vi.importActual<typeof import("./client.js")>("./client.js");
+          const client = actual.createZulipClient({ baseUrl: "https://zulip.example", email: "bot@example.test", apiKey: "fixture",
+            fetchImpl: vi.fn(async () => new Response(JSON.stringify({ result: "error", code: "BAD_EVENT_QUEUE_ID", msg: "queue unavailable" }),
+              { status: 400, headers: { "content-type": "application/json" } })) });
+          return client.request("/events");
+        }
         if (form === "legacy thrown") throw new Error("Bad event queue id");
         return { result: "error", code: "BAD_EVENT_QUEUE_ID", msg: "Bad event queue" };
       }).mockImplementationOnce(async () => ({ result: "success", events: [{ id: 1, type: "heartbeat" }] }))

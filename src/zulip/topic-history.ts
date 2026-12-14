@@ -43,8 +43,9 @@ function renderHistory(params: HistoryParams, messages: ZulipMessage[], excluded
     if (String(message.id) === params.messageId || Number(message.id) >= Number(params.messageId) || excluded.has(String(message.id))) continue;
     const timestamp = Number(message.timestamp) * 1000;
     if (!Number.isFinite(timestamp) || !message.timestamp || timestamp < now - config.maxAgeHours * 3600000 || timestamp > now) continue;
-    const content = plainText(message.content ?? "");
     const own = String(message.sender_id) === params.botUserId || message.sender_email === params.botEmail;
+    if (!own && !params.isSenderAuthorized(message)) continue;
+    const content = plainText(message.content ?? "");
     if (!content || (own && (message.submessages?.some(sub => sub.msg_type === "widget") ||
       /^(?:\*\*)?Progress card\b|^(?:Thinking[.…]|Approval required\b|Exec approval\b)/i.test(content) || params.placeholderTexts.includes(content)))) continue;
     const row = { id: String(message.id), sender: (message.sender_full_name || message.sender_email || "unknown").slice(0, 200), timestamp: new Date(timestamp).toISOString(), content };
@@ -74,6 +75,7 @@ type HistoryParams = {
   messageId: string;
   botUserId: string;
   botEmail: string;
+  isSenderAuthorized: (message: ZulipMessage) => boolean;
   placeholderTexts: string[];
   config: Required<ZulipTopicHistoryConfig>;
   log: (message: string) => void;

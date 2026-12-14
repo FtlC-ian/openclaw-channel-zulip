@@ -12,10 +12,10 @@ vi.mock("openclaw/plugin-sdk/question-gateway-runtime", () => ({ questionGateway
 const questionId = "ask_0123456789abcdef0123456789abcdef";
 const values = ["Staging", "Production"];
 const conversation = { kind: "stream" as const, stream: "4", topic: "deploys" };
-const payload = (labels = values, optionValues = values) => ({ channelData: { askUser: { questionId, optionValues } },
+const payload = (labels = values, optionValues = values, id = questionId) => ({ channelData: { askUser: { questionId: id, optionValues } },
   presentation: { title: "Where\n now?", blocks: [{ type: "buttons" as const,
     buttons: [1, 0].map(index => ({ label: labels[index],
-      action: { type: "question" as const, questionId, optionValue: optionValues[index] } })),
+      action: { type: "question" as const, questionId: id, optionValue: optionValues[index] } })),
   }] as MessagePresentation["blocks"] } });
 
 let store: ZulipQuestionZformStore;
@@ -59,14 +59,14 @@ afterEach(() => { store.clear(); vi.useRealTimers(); vi.restoreAllMocks(); });
 
 function allowCustomInput(input: ReturnType<typeof payload>) {
   const block = input.presentation.blocks.find(block => block.type === "buttons")!;
-  block.buttons.push({ label: "Other…", action: { type: "question", questionId, intent: "custom-input" } });
+  block.buttons.push({ label: "Other…", action: { type: "question", questionId: input.channelData.askUser.questionId, intent: "custom-input" } });
   return input;
 }
 
-function register(input = allowCustomInput(payload())) {
+function register(input = allowCustomInput(payload()), sourceMessageId = "9001") {
   const preparation = store.prepare(input, "poll")!;
   expect(store.register({ preparation, accountId: "default", conversation, authorizedSenderId: "alice@example.test",
-    sourceMessageId: "9001", sourceText: preparation.pollContent!, client, logWarn: log })).toBe(true);
+    sourceMessageId, sourceText: preparation.pollContent!, client, logWarn: log })).toBe(true);
   return preparation;
 }
 const event = (overrides: Partial<ZulipEvent> = {}): ZulipEvent => ({ id: 1, type: "submessage", msg_type: "widget",
@@ -106,20 +106,68 @@ describe("native poll question bindings", () => {
     expect(await reply("(1) Staging: quick")).toMatchObject({ status: "answered", optionValue: "Staging" });
   });
 
-  it("routes display-only ambiguity as ordinary text when Other is offered", async () => {
-    register(allowCustomInput(payload(["Same", "Same"])));
+  it.each([false, true])("routes display-only ambiguity as ordinary text with Other=%s", async customInput => {
+    const input = payload(["Same", "Same"]);
+    register(customInput ? allowCustomInput(input) : input);
     const message = { accountId: "default", conversation, senderId: identity.email, text: "Same" };
     expect(store.recognizes(message)).toBe(false);
     expect(await store.intercept({ cfg: {}, message })).toEqual({ recognized: false });
     expect(gateway.resolveOption).not.toHaveBeenCalled();
   });
 
-  it("resolves numbered poll replies only at the specified index", async () => {
-    const options = ["Staging", "(1) Staging"];
-    register(payload(options, options));
-    const reply = (text: string) => store.intercept({ cfg: {}, message: { accountId: "default", conversation, senderId: identity.email, text } });
-    expect(await reply("(2) Staging")).not.toMatchObject({ status: "answered" });
-    expect(await reply("(1) Staging")).toMatchObject({ status: "answered", optionValue: "Staging" });
+  it.each([
+    { text: "2 weeks", labels: ["2 weeks", "weeks"], options: ["2 weeks", "weeks"] },
+    { text: "10 minutes", labels: ["10 minutes", "Later"], options: ["Soon", "Later"] },
+    { text: "(2) Later", labels: ["(2) Later", "Later"], options: ["(2) Later", "Later"] },
+  ])("prefers a whole poll label or display match for $text", async ({ text, labels, options }) => {
+    register(payload(labels, options));
+    const message = { accountId: "default", conversation, senderId: identity.email, text };
+    expect(await store.intercept({ cfg: {}, message })).toMatchObject({ status: "answered", optionValue: options[0] });
+    expect(gateway.resolveOption).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ optionValue: options[0] }));
+  });
+
+  it.each([
+    { text: "(2) something unrelated" },
+    { text: "10 minutes" },
+    { text: "5" },
+    { text: "3" },
+    { text: "(2) Staging" },
+    { text: "something unrelated", html: '<ol start="10"><li>something unrelated</li></ol>' },
+  ])("passes unmatched numbered poll replies through: $text ($html)", async selection => {
+    register();
+    const message = { accountId: "default", conversation, senderId: identity.email, ...selection };
+    expect(await store.intercept({ cfg: {}, message })).toEqual({ recognized: false });
+    expect(store.recognizes(message)).toBe(false);
+    expect(gateway.resolveOption).not.toHaveBeenCalled();
+  });
+
+  it("protects a mismatched ordered-list reply when core would see a canonical label", async () => {
+    register();
+    const message = { accountId: "default", conversation, senderId: identity.email, text: "Staging",
+      html: '<ol start="2"><li>Staging</li></ol>' };
+    expect(store.recognizes(message)).toBe(true);
+    expect(await store.intercept({ cfg: {}, message })).toMatchObject({ status: "rejected" });
+    expect(gateway.resolveOption).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("settles the sole matching poll despite a display collision on another with Other=%s", async customInput => {
+    const firstQuestionId = "ask_1123456789abcdef0123456789abcdef";
+    const input = payload(["Same", "Same"], values, firstQuestionId);
+    register(customInput ? allowCustomInput(input) : input, "9002");
+    register(payload(["Same", "Production"]));
+    const message = { accountId: "default", conversation, senderId: identity.email, text: "Same" };
+    expect(store.recognizes(message)).toBe(true);
+    expect(await store.intercept({ cfg: {}, message })).toMatchObject({ status: "answered", optionValue: "Staging" });
+    expect(gateway.resolveOption).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ questionId, optionValue: "Staging" }));
+  });
+
+  it("passes a number through when it would select options on two open polls", async () => {
+    register(payload(values, values, "ask_1123456789abcdef0123456789abcdef"), "9002");
+    register();
+    const message = { accountId: "default", conversation, senderId: identity.email, text: "2" };
+    expect(await store.intercept({ cfg: {}, message })).toEqual({ recognized: false });
+    expect(store.recognizes(message)).toBe(false);
+    expect(gateway.resolveOption).not.toHaveBeenCalled();
   });
 
   it("requires the displayed prefix to disambiguate identical presentation labels", async () => {
@@ -127,8 +175,6 @@ describe("native poll question bindings", () => {
     store.register({ preparation, accountId: "default", conversation, authorizedSenderId: identity.email,
       sourceMessageId: "9001", sourceText: preparation.pollContent!, client });
     const message = { accountId: "default", conversation, senderId: identity.email };
-    expect(await store.intercept({ cfg: {}, message: { ...message, text: "Same" } })).toMatchObject({ status: "rejected" });
-    expect(gateway.resolveOption).not.toHaveBeenCalled();
     expect(await store.intercept({ cfg: {}, message: { ...message, text: "(2) Same" } })).toMatchObject({ optionValue: "Production" });
   });
 

@@ -348,10 +348,10 @@ function parseControlToken(text: string, expectedBotMention?: string):
   return { recognized: true, nonce: match[1], ...(match[3] ? { addedKey: match[3] } : { optionIndex: Number(match[2]) }) };
 }
 
-type FallbackSelection =
+type FallbackSelection = (
   | { kind: "index"; optionIndex: number; optionText?: string }
   | { kind: "text"; optionText: string }
-  | { kind: "invalid" };
+  | { kind: "invalid" }) & { wholeText?: string };
 
 function decodeZulipText(text: string): string {
   return text
@@ -364,6 +364,19 @@ function decodeZulipText(text: string): string {
 }
 
 function parseFallbackSelection(params: {
+  text: string;
+  html?: string;
+  expectedBotMention?: string;
+}): FallbackSelection | undefined {
+  const selection = parseFallbackSyntax(params);
+  // Ordered-list HTML carries an explicit index even when Zulip's plain text
+  // has lost it. Otherwise preserve the whole reply before numeric parsing.
+  return selection && !/<\/?(?:ol|li)\b/iu.test(params.html ?? "")
+    ? { ...selection, wholeText: stripExpectedBotMention(params.text, params.expectedBotMention).trim() }
+    : selection;
+}
+
+function parseFallbackSyntax(params: {
   text: string;
   html?: string;
   expectedBotMention?: string;
@@ -408,10 +421,20 @@ function resolveFallbackOption(
   binding: ZulipQuestionBinding,
   selection: FallbackSelection,
 ): { kind: "match"; optionValue: string } | { kind: "invalid" } | { kind: "none" } | { kind: "ambiguous"; allowText: boolean } {
-  if (selection.kind === "invalid") {
-    return { kind: "invalid" };
+  if (selection.wholeText) {
+    const text = selection.wholeText.toLowerCase();
+    const canonicalText = binding.restored ? bindingHash(text) : text;
+    const candidates = binding.optionValues.filter((value, i) =>
+      value.trim().toLowerCase() === canonicalText || binding.poll?.displayOptions[i]?.toLowerCase() === text);
+    if (candidates.length > 1) {
+      // Core canonicalizes labels before Other. Only display-only collisions
+      // can safely pass through; a canonical collision must be rephrased.
+      return { kind: "ambiguous", allowText: !candidates.some(value => value.trim().toLowerCase() === canonicalText) };
+    }
+    if (candidates.length === 1) return { kind: "match", optionValue: candidates[0]! };
   }
   if (binding.poll) {
+    if (selection.kind === "invalid") return { kind: "none" };
     const { optionValues, poll } = binding;
     const normalized = selection.optionText?.trim().toLowerCase();
     const displayPrefix = selection.kind === "text" ? normalized?.match(/^\((\d+)\)\s+(.+)$/u) : undefined;
@@ -422,16 +445,19 @@ function resolveFallbackOption(
     if (index !== undefined) {
       const value = optionValues[index];
       if (value && (!text || matches(value, index))) return { kind: "match", optionValue: value };
-      return { kind: !value || displayPrefix || optionValues.some(matches) ? "invalid" : "none" };
+      // HTML can hide an index from core's plain-text parser. Do not forward
+      // a mismatched canonical label that core would silently reinterpret.
+      return { kind: !selection.wholeText && optionValues.some(isCanonical) ? "invalid" : "none" };
     }
     const candidates = optionValues.filter(matches);
     if (candidates.length > 1) {
       // Core canonicalizes plain-text answers too. A collision with a canonical
       // label must be rephrased or numbered rather than handed to that parser.
-      return { kind: "ambiguous", allowText: poll.customInput && !candidates.some(isCanonical) };
+      return { kind: "ambiguous", allowText: !candidates.some(isCanonical) };
     }
     return candidates.length === 1 ? { kind: "match", optionValue: candidates[0]! } : { kind: "none" };
   }
+  if (selection.kind === "invalid") return { kind: "invalid" };
   if (selection.kind === "text") {
     const optionValue = binding.optionValues.find(
       (value) => value.trim().toLowerCase() === (binding.restored ? bindingHash(selection.optionText.trim().toLowerCase()) : selection.optionText.trim().toLowerCase()),
@@ -705,10 +731,12 @@ export class ZulipQuestionZformStore {
       return true;
     }
     const selection = parseFallbackSelection(message);
-    return Boolean(selection && this.fallbackBindings(message).some(binding => {
-      const resolution = resolveFallbackOption(binding, selection);
-      return resolution.kind !== "none" && !(resolution.kind === "ambiguous" && resolution.allowText);
-    }));
+    const matches = selection ? this.fallbackBindings(message)
+      .map(binding => ({ binding, resolution: resolveFallbackOption(binding, selection) }))
+      .filter(({ resolution }) => resolution.kind !== "none" && !(resolution.kind === "ambiguous" && resolution.allowText)) : [];
+    const active = matches.filter(({ binding }) => !binding.terminal && binding.expiresAt > Date.now());
+    if (active.length === 0) return matches.length > 0;
+    return !(active.length > 1 && active.every(({ binding, resolution }) => binding.poll && resolution.kind === "match"));
   }
 
   async readVote(params: { event: ZulipEvent; accountId: string; client: ZulipClient; botUserId: string; abortSignal?: AbortSignal }): Promise<ZulipMessage | undefined> {
@@ -924,15 +952,11 @@ export class ZulipQuestionZformStore {
     const activeBindings = identityBindings.filter(
       (binding) => !binding.terminal && binding.expiresAt > now,
     );
-    if (selection.kind === "invalid") {
-      return activeBindings.length > 0
-        ? { recognized: true, status: "rejected", feedback: "That question option is invalid." }
-        : { recognized: false };
-    }
     const activeMatches = activeBindings
       .map((binding) => ({ binding, resolution: resolveFallbackOption(binding, selection) }))
-      .filter((candidate) => candidate.resolution.kind !== "none");
+      .filter(({ resolution }) => resolution.kind !== "none" && !(resolution.kind === "ambiguous" && resolution.allowText));
     if (activeMatches.length > 1) {
+      if (activeMatches.every(({ binding, resolution }) => binding.poll && resolution.kind === "match")) return { recognized: false };
       return {
         recognized: true,
         status: "rejected",

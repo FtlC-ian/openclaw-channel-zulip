@@ -33,15 +33,51 @@ No queue acknowledgement, ingress, broker, dependency or core API changes.
   heading. Transient failures still defer the queue prefix and retry. Internal
   added-option controls require monitor vote provenance and cannot be typed to
   bypass it. Gateway settlement remains the cross-surface first-answer arbiter.
-- Numbered poll replies select by index; if a label or the actual capped display
-  text (`label: description`) follows, it must match that same index. Unprefixed
-  matches are collected case-insensitively across canonical labels and display
-  text. If more than one index matches, no option is selected. With Other,
-  display-only ambiguity goes to ordinary text handling. If the reply also
+- Whole-text matches are checked case-insensitively across canonical labels and
+  actual capped display text (`label: description`) before numeric parsing, so
+  labels such as `2 weeks` are not mistaken for indices. Otherwise a numbered
+  poll reply selects only an index from 1 to N, with no following text or text
+  matching that same option. Mismatches and out-of-range numbers pass through
+  as ordinary text (Other when permitted, otherwise normal agent handling).
+  Display-only ambiguity also passes through, with or without Other, and does
+  not count as a match/conflict against another open question. Multiple real
+  poll matches select nothing and pass through. If the reply also
   matches a canonical label, it must be numbered or rephrased: core would
   otherwise resolve that label as a declared option, even with Other enabled.
-  Malformed presentation option blocks retain the label-only fallback. Zform
-  matching is unchanged.
+  The same protection applies when ordered-list HTML carries an index that
+  disagrees with the canonical label in plain text. Malformed presentation
+  option blocks retain the label-only fallback. Zform has the identical
+  digit-leading-label bug and shares only the trivial whole-text-first fix;
+  its existing numbered/list rejection and cross-question behavior remain.
+
+### PR #163 final cycle: typed replies are not discarded
+
+Structural scope: matching/recognition only; canonical option values, Gateway
+settlement, sender authorization, monitor dispatch, poll lifecycle and zform
+durability are unchanged. Existing uncommitted regression edits were reviewed
+and retained, with recognition coverage for the sole cross-question match.
+No new public or test-only seam was introduced.
+
+Manual test-value gate: store entry-point tests own exact-label/display priority,
+unmatched numbered pass-through, cross-question display collisions and recognition
+agreement. Existing canonical-collision/list tests preserve the core-parser guard;
+the zform regression independently demonstrates its identical numeric precedence
+bug. SDK doubles prove canonical resolution requests/no write, not live Gateway
+Other settlement or Zulip UI behavior. Existing monitor tests remain the owner
+of ordinary dispatch. No reviewer was arranged in this final cycle.
+
+Fail-before against unchanged production at `105facaa678ea65ad6c891797e94e150290fb921`:
+**2 files failed; 14 failed / 154 passed (168 tests)**, exit 1. In particular,
+`2 weeks` selected the wrong option, unmatched `(2) something unrelated` and
+`10 minutes` were rejected, and display collisions blocked another question's
+real match. Log: `/Volumes/WorkingSpace/openclaw/tmp/zulip163-final-red.log`.
+
+Final verification: **42 Vitest files / 1,321 tests**, **15/15 Node script
+tests**, TypeScript/build, manifest consistency, **36 SDK specifiers** and
+`git diff --check` passed. Logs: `zulip163-final-{focused,full,build}.log` in
+the same task TMPDIR. Existing dependencies only; no install, push, comment,
+configuration change, deployment or reviewer request. Generated local Node
+compile-cache metadata was relocated to task TMPDIR, not committed.
 
 ### Free-text settlement evidence (pinned OpenClaw 2026.9.6)
 

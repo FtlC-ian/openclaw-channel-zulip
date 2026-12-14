@@ -644,6 +644,10 @@ does not reset it. Ask explicitly about earlier discussion after compaction.
 
 Only the exact current stream id and topic are queried with this account's Zulip
 credentials. Returned records are independently checked for matching scope.
+Only senders authorized by the triggering message's effective group allowlist
+(groupAllowFrom, falling back to allowFrom), plus the bot's own messages, are
+included. groupPolicy "open" permits everyone; unauthorized senders are omitted
+entirely, not redacted. Pairing-store approvals do not widen history access.
 Selection is newest first, strictly before the triggering message, within the
 age window. At most 2 × maxMessages + 1 records are fetched (maximum 201), so
 widget-heavy topics can yield fewer than maxMessages. Missing/future timestamps
@@ -772,6 +776,15 @@ Set `channels.zulip.progressCard.enabled: true` (or under an account) to mirror
 the agent's core `progress_card` calls into one editable message per conversation.
 It is off by default and independent of the per-turn `streaming.mode: "progress"` draft.
 Cards show markdown and ordered ✅ / ▶ / ◻ steps; clearing leaves a short inert state.
+On an update within 60 seconds of the realm's message edit limit, the plugin
+posts a fresh card and marks the old one “continued below ↓” when still editable.
+The minute of headroom allows for network and scheduling delays; for limits of
+120 seconds or less, proactive handoff is disabled and reactive replacement remains.
+Idle cards and unchanged updates never rotate.
+The limit comes from queue registration and refreshes when the queue is replaced; if unknown,
+the plugin assumes Zulip's 600-second default. An unlimited realm never rotates
+proactively. Older recovered cards without a recorded creation time retain the
+reactive replacement behavior. A failed continuation edit is best-effort.
 Set `channels.zulip.progressCard.activeEmoji: "waiting"` (or
 `channels.zulip.accounts.<accountId>.progressCard.activeEmoji`) to replace ▶ with
 `:waiting:` for the in-progress step. Use a simple emoji name without colons
@@ -789,7 +802,7 @@ reload is deferred while runs are active, saving the setting is not proof that
 the running channel has applied it. See [the MCP coverage audit](docs/progress-card-mcp-coverage.md).
 
 Restart records use the public plugin state store and contain only identifiers,
-conversation topics, hashes and revision floors, never message content or credentials.
+conversation topics, message creation timestamps, hashes and revision floors, never message content or credentials.
 They share a bounded 40-record budget across accounts (legacy hosts reserve 950
 of the 1000 plugin-state rows for ingress); records expire after 30 days.
 Pending approval controls are rebound from the public pending lists. Native

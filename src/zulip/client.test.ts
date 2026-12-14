@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import {
   addZulipReaction,
@@ -15,10 +16,15 @@ import {
   fetchZulipMessages,
   registerZulipQueue,
   fingerprintZulipQueueRegistration,
+  getZulipEditLimit,
+  setZulipEditLimit,
+  zulipQueueRegistrationBody,
   removeZulipReaction,
   searchZulipMessages,
   sendZulipStreamMessage,
   updateZulipMessageFlags,
+  uploadZulipFile,
+  deleteZulipQueue,
   zulipRequestWithRetry,
   type ZulipRequestLogger,
 } from "./client.js";
@@ -29,6 +35,206 @@ function jsonResponse(body: unknown, init?: ResponseInit): Response {
     headers: { "content-type": "application/json", ...(init?.headers ?? {}) },
   });
 }
+
+describe("ordinary request deadlines", () => {
+  const clientFor = (fetchImpl: typeof fetch) => createZulipClient({
+    baseUrl: "https://zulip.example", email: "bot@example.test", apiKey: "fixture", fetchImpl,
+  });
+  const untilAborted = (signal: AbortSignal) => new Promise<never>((_, reject) => {
+    signal.throwIfAborted();
+    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+  });
+  it.each([
+    ["direct", "headers"], ["direct", "body"], ["retry", "headers"], ["retry", "body"],
+  ])("bounds stalled %s requests at the %s stage to 30 seconds per attempt", async (path, stage) => {
+    vi.useFakeTimers();
+    try {
+      const caller = new AbortController();
+      const fetchImpl = vi.fn<typeof fetch>(async (_, init) => {
+        const stalled = () => untilAborted(init!.signal!);
+        return stage === "headers" ? stalled() : { ok: true, json: stalled } as unknown as Response;
+      });
+      const client = clientFor(fetchImpl);
+      let error: unknown;
+      const request = (path === "direct" ? client.request("/users/me", { signal: caller.signal })
+        : zulipRequestWithRetry(client, "/users/me", { signal: caller.signal }, { maxRetries: 1, baseDelayMs: 0 }))
+        .catch(value => { error = value; });
+      try {
+        await vi.advanceTimersByTimeAsync(29999);
+        expect(error).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(path === "direct" ? 1 : 30002);
+        expect(error).toMatchObject({ name: "TimeoutError" });
+        expect(fetchImpl).toHaveBeenCalledTimes(path === "direct" || stage === "body" ? 1 : 2);
+        expect(caller.signal.aborted).toBe(false);
+      } finally { caller.abort(); await request; }
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each(["direct", "retry"])("preserves caller cancellation on the %s path without retrying", async path => {
+    const caller = new AbortController();
+    const fetchImpl = vi.fn<typeof fetch>(async (_, init) => untilAborted(init!.signal!));
+    const client = clientFor(fetchImpl);
+    const pending = path === "direct" ? client.request("/users/me", { signal: caller.signal })
+      : zulipRequestWithRetry(client, "/users/me", { signal: caller.signal }, { baseDelayMs: 0 });
+    const reason = new Error("caller stopped");
+    caller.abort(reason);
+    await expect(pending).rejects.toBe(reason);
+    expect(fetchImpl).toHaveBeenCalledOnce();
+  });
+
+  it("retries a timed out attempt with a fresh deadline and can recover", async () => {
+    vi.useFakeTimers();
+    const caller = new AbortController();
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementationOnce(async (_, init) => untilAborted(init!.signal!))
+      .mockResolvedValueOnce(jsonResponse({ result: "success" }));
+    const pending = zulipRequestWithRetry(clientFor(fetchImpl), "/users/me", { signal: caller.signal }, { baseDelayMs: 0 });
+    let result: unknown;
+    const settled = pending.then(value => { result = value; }, () => {});
+    try {
+      await vi.advanceTimersByTimeAsync(30001);
+      expect(result).toEqual({ result: "success" });
+      expect(fetchImpl).toHaveBeenCalledTimes(2);
+      expect(fetchImpl.mock.calls[1][1]!.signal!.aborted).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { caller.abort(); await settled; vi.useRealTimers(); }
+  });
+
+  it("leaves the events long-poll deadline at timeoutMs plus 15 seconds", async () => {
+    vi.useFakeTimers();
+    const caller = new AbortController();
+    const fetchImpl = vi.fn<typeof fetch>(async (_, init) => untilAborted(init!.signal!));
+    let error: unknown;
+    const pending = getZulipEventsWithRetry(clientFor(fetchImpl), { queueId: "q", lastEventId: 0, signal: caller.signal })
+      .catch(value => { error = value; });
+    try {
+      await vi.advanceTimersByTimeAsync(104999);
+      expect(error).toBeUndefined();
+      expect(fetchImpl).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(error).toMatchObject({ name: "AbortError" });
+      expect(fetchImpl).toHaveBeenCalledOnce();
+    } finally { caller.abort(); await pending; vi.useRealTimers(); }
+  });
+
+  it.each(["POST", "PATCH"])("does not retry a %s with a malformed successful response", async method => {
+    for (const path of ["direct", "retry"]) {
+      const fetchImpl = vi.fn<typeof fetch>(async () => new Response("not JSON", { status: 200 }));
+      const client = clientFor(fetchImpl);
+      const pending = path === "direct" ? client.request("/messages", { method })
+        : zulipRequestWithRetry(client, "/messages", { method }, { maxRetries: 1, baseDelayMs: 0 });
+      await expect(pending).rejects.toBeInstanceOf(SyntaxError);
+      expect(fetchImpl).toHaveBeenCalledOnce();
+    }
+  });
+
+  it.each([
+    ["POST", "headers"], ["POST", "body"], ["PATCH", "headers"], ["PATCH", "body"],
+  ])("does not retry a dispatched %s after its %s deadline", async (method, stage) => {
+    vi.useFakeTimers();
+    const caller = new AbortController();
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementationOnce(async (_, init) => {
+      const stalled = () => untilAborted(init!.signal!);
+      return stage === "headers" ? stalled() : { ok: true, json: stalled } as unknown as Response;
+    }).mockImplementation(async () => jsonResponse({ result: "success" }));
+    let error: unknown;
+    const pending = zulipRequestWithRetry(clientFor(fetchImpl), "/messages", { method, signal: caller.signal }, { baseDelayMs: 0 })
+      .catch(value => { error = value; });
+    try {
+      await vi.advanceTimersByTimeAsync(30001);
+      expect(error).toMatchObject({ name: "TimeoutError" });
+      expect(fetchImpl).toHaveBeenCalledOnce();
+    } finally { caller.abort(); await pending; vi.useRealTimers(); }
+  });
+
+  it.each([
+    ["POST", undefined], ["POST", "ECONNRESET"], ["POST", "UND_ERR_HEADERS_TIMEOUT"],
+    ["POST", "ETIMEDOUT"], ["PATCH", "ECONNRESET"],
+  ])("does not retry ambiguous %s transport failure %s", async (method, code) => {
+    const error = new TypeError("fetch failed", code ? { cause: Object.assign(new Error("transport failure"), { code }) } : undefined);
+    const fetchImpl = vi.fn<typeof fetch>().mockRejectedValue(error);
+    await expect(zulipRequestWithRetry(clientFor(fetchImpl), "/messages", { method }, { maxRetries: 1, baseDelayMs: 0 }))
+      .rejects.toBe(error);
+    expect(fetchImpl).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["POST", "ECONNREFUSED"], ["POST", "ENOTFOUND"], ["POST", "EAI_AGAIN"],
+    ["POST", "UND_ERR_CONNECT_TIMEOUT"], ["POST", "ETIMEDOUT"], ["PATCH", "ECONNREFUSED"],
+  ])("retries %s when undici reports connect-phase %s", async (method, code) => {
+    const error = new TypeError("fetch failed", { cause: Object.assign(new Error("connect failed"), { code, syscall: "connect" }) });
+    const fetchImpl = vi.fn<typeof fetch>().mockRejectedValueOnce(error).mockImplementation(async () => jsonResponse({ result: "success" }));
+    await expect(zulipRequestWithRetry(clientFor(fetchImpl), "/messages", { method }, { baseDelayMs: 0 }))
+      .resolves.toEqual({ result: "success" });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it("retries a write when every happy-eyeballs connect attempt failed", async () => {
+    const attempt = (code: string, address: string) => Object.assign(new Error(`connect ${code} ${address}`), { code, syscall: "connect", address });
+    const aggregate = Object.assign(new AggregateError([attempt("ETIMEDOUT", "2001:db8::1"), attempt("ECONNREFUSED", "192.0.2.1")]), { code: "ETIMEDOUT" });
+    const error = new TypeError("fetch failed", { cause: aggregate });
+    const fetchImpl = vi.fn<typeof fetch>().mockRejectedValueOnce(error).mockImplementation(async () => jsonResponse({ result: "success" }));
+    await expect(zulipRequestWithRetry(clientFor(fetchImpl), "/messages", { method: "POST" }, { baseDelayMs: 0 }))
+      .resolves.toEqual({ result: "success" });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not retry a write when any happy-eyeballs attempt failed after connecting", async () => {
+    const connectFailure = Object.assign(new Error("connect ETIMEDOUT"), { code: "ETIMEDOUT", syscall: "connect" });
+    const midRequest = Object.assign(new Error("socket reset"), { code: "ECONNRESET" });
+    const error = new TypeError("fetch failed", { cause: Object.assign(new AggregateError([connectFailure, midRequest]), { code: "ETIMEDOUT" }) });
+    const fetchImpl = vi.fn<typeof fetch>().mockRejectedValue(error);
+    await expect(zulipRequestWithRetry(clientFor(fetchImpl), "/messages", { method: "POST" }, { maxRetries: 1, baseDelayMs: 0 }))
+      .rejects.toBe(error);
+    expect(fetchImpl).toHaveBeenCalledOnce();
+  });
+
+  it("does not impose the ordinary deadline on a multipart file upload", async () => {
+    vi.useFakeTimers();
+    let finish!: (response: Response) => void;
+    let signal: AbortSignal | null | undefined;
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementationOnce(async (_, init) => {
+      signal = init?.signal;
+      return new Promise<Response>((resolve, reject) => {
+        finish = resolve;
+        signal?.addEventListener("abort", () => reject(signal!.reason), { once: true });
+      });
+    }).mockImplementation(async () => jsonResponse({ result: "success", uri: "/user_uploads/slow.bin" }));
+    const { fileURLToPath } = await import("node:url");
+    const pending = uploadZulipFile(clientFor(fetchImpl), fileURLToPath(new URL("../../package.json", import.meta.url)));
+    const settled = pending.catch(() => undefined);
+    try {
+      await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledOnce());
+      expect(fetchImpl.mock.calls[0][1]?.body).toBeInstanceOf(FormData);
+      await vi.advanceTimersByTimeAsync(60000);
+      expect(signal?.aborted ?? false).toBe(false);
+      expect(fetchImpl).toHaveBeenCalledOnce();
+      finish(jsonResponse({ result: "success", uri: "/user_uploads/slow.bin" }));
+      await expect(pending).resolves.toEqual({ url: "https://zulip.example/user_uploads/slow.bin" });
+    } finally {
+      finish?.(jsonResponse({ result: "success", uri: "/user_uploads/slow.bin" }));
+      await vi.advanceTimersByTimeAsync(2000);
+      await settled;
+      vi.useRealTimers();
+    }
+  });
+
+  it("bounds DELETE event queue cleanup without shortening GET polling", async () => {
+    vi.useFakeTimers();
+    let finish!: (response: Response) => void;
+    const fetchImpl = vi.fn<typeof fetch>(async (_, init) => new Promise<Response>((resolve, reject) => {
+      finish = resolve;
+      init?.signal?.addEventListener("abort", () => reject(init.signal!.reason), { once: true });
+    }));
+    let complete = false;
+    const pending = deleteZulipQueue(clientFor(fetchImpl), "q").then(() => { complete = true; });
+    try {
+      await vi.advanceTimersByTimeAsync(30000);
+      expect(complete).toBe(true);
+      expect(fetchImpl).toHaveBeenCalledOnce();
+      expect(fetchImpl.mock.calls[0][1]?.method).toBe("DELETE");
+    } finally { finish(jsonResponse({ result: "success" })); await pending; vi.useRealTimers(); }
+  });
+});
 
 describe("HTTP error fields", () => {
   it.each(["direct", "retry"])("keeps reserved server codes out of host error classification on the %s request path", async path => {
@@ -87,6 +293,34 @@ describe("resource ID validation", () => {
 });
 
 describe("registerZulipQueue", () => {
+  it("isolates edit limits by account and normalized realm and clears unknown values", () => {
+    setZulipEditLimit("limit-a", "https://realm.test/", null);
+    setZulipEditLimit("limit-b", "https://realm.test", 180);
+    setZulipEditLimit("limit-a", "https://other.test", 300);
+    expect(getZulipEditLimit("limit-a", "https://realm.test")).toBeNull();
+    expect(getZulipEditLimit("limit-b", "https://realm.test/")).toBe(180);
+    expect(getZulipEditLimit("limit-a", "https://other.test/")).toBe(300);
+    setZulipEditLimit("limit-a", "https://realm.test", undefined);
+    expect(getZulipEditLimit("limit-a", "https://realm.test/")).toBeUndefined();
+    expect(getZulipEditLimit("limit-b", "https://realm.test")).toBe(180);
+  });
+  it("keeps the 2026.12.0 queue fingerprint independent of fetch-only fields", () => {
+    const params = { eventTypes: ["message", "reaction"] };
+    const body = zulipQueueRegistrationBody(params);
+    expect(body.has("fetch_event_types")).toBe(true);
+    const withFetch = fingerprintZulipQueueRegistration(params);
+    body.delete("fetch_event_types");
+    const withoutFetch = createHash("sha256").update(body.toString()).digest("hex");
+    expect(withFetch).toBe(withoutFetch);
+    expect(withFetch).toBe("cecac6493c95095b59ca28fc2800e8d3f5e547626e81870a27d44ff3901cef1d");
+  });
+  it.each([[120, 120], [null, null], [0, null], [undefined, undefined]])("captures realm edit limit %s", async (limit, expected) => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(jsonResponse({ result: "success", queue_id: "q", realm_message_content_edit_limit_seconds: limit }));
+    const client = createZulipClient({ baseUrl: "https://zulip.example.test", email: "bot@example.test", apiKey: "test", fetchImpl });
+    await registerZulipQueue(client, { eventTypes: ["message"] });
+    expect(getZulipEditLimit("default", client.baseUrl)).toBe(expected);
+    expect(JSON.parse(new URLSearchParams(String(fetchImpl.mock.calls[0][1]?.body)).get("fetch_event_types")!)).toContain("realm");
+  });
   it("fingerprints actual registration parameters, canonicalizing event types but not local stream policy", () => {
     const fingerprint = fingerprintZulipQueueRegistration({ eventTypes: ["message", "reaction"], streams: ["a"] });
     expect(fingerprintZulipQueueRegistration({ eventTypes: ["reaction", "message"], streams: ["b"] })).toBe(fingerprint);

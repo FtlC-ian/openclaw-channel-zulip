@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createZulipClient, editZulipMessage, sendZulipPrivateMessage, sendZulipStreamMessage } from "./client.js";
+import { createZulipClient, editZulipMessage, registerZulipQueue, sendZulipPrivateMessage, sendZulipStreamMessage, setZulipEditLimit, zulipQueueRegistrationBody } from "./client.js";
 import { ZulipProgressCards } from "./progress-card.js";
 import { sendMessageZulip, sendPollZulip } from "./send.js";
 import { setZulipRuntime } from "../runtime.js";
@@ -21,13 +21,41 @@ function transport(config = cfg) {
   const calls: { path: string; body: URLSearchParams }[] = [];
   const fetchImpl = vi.fn<typeof fetch>(async (url, init) => {
     calls.push({ path: new URL(String(url)).pathname, body: new URLSearchParams(String(init?.body)) });
-    return Response.json({ result: "success", id: 42 });
+    return Response.json({ result: "success", id: calls.length + 41, queue_id: "queue-hardening" });
   });
   const client = createZulipClient({ baseUrl: "https://zulip.test", email: "bot@test", apiKey: key, cfg: config, fetchImpl } as any);
   return { client, calls, fetchImpl };
 }
 
 describe("outbound hardening at transport boundaries", () => {
+  it("does not alter queue registration event types, fetch event types or other register params", async () => {
+    const { client, calls, fetchImpl } = transport();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const params = { eventTypes: ["message", "reaction", key], idleTimeoutSeconds: 120 };
+    const original = zulipQueueRegistrationBody(params).toString();
+    await registerZulipQueue(client, params, "hardening-registration");
+    expect(fetchImpl.mock.calls[0][1]?.body).toBe(original);
+    expect(JSON.parse(calls[0].body.get("event_types")!)).toContain(key);
+    expect(JSON.parse(calls[0].body.get("fetch_event_types")!)).toContain(key);
+    const extra = new URLSearchParams(original);
+    extra.set("client", token); extra.set("narrow", password);
+    await client.request("/register", { method: "POST", body: extra.toString() });
+    expect(fetchImpl.mock.calls[1][1]?.body).toBe(extra.toString());
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("redacts content without touching Authorization headers or query auth", async () => {
+    const { client, calls, fetchImpl } = transport();
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const path = `/messages/42?api_key=${encodeURIComponent(key)}`;
+    await client.request(path, { method: "PATCH", headers: { "X-Auth": token }, body: new URLSearchParams({ content: key }).toString() });
+    expect(String(fetchImpl.mock.calls[0][0])).toBe(`https://zulip.test/api/v1${path}`);
+    const headers = new Headers(fetchImpl.mock.calls[0][1]?.headers);
+    expect(headers.get("Authorization")).toBe(`Basic ${Buffer.from(`bot@test:${key}`).toString("base64")}`);
+    expect(headers.get("X-Auth")).toBe(token);
+    expect(calls[0].body.get("content")).toBe("[redacted]\n⚠️ A credential was removed from this message.");
+  });
+
   it.each(["stream", "dm", "edit", "poll-update"])("redacts all configured credentials in %s payloads and topics", async kind => {
     vi.stubEnv("ZULIP_API_KEY", envKey);
     const config = structuredClone(cfg); delete config.channels.zulip.apiKey;
@@ -107,6 +135,31 @@ describe("outbound hardening at transport boundaries", () => {
       }
       expect(calls[0].body.get("topic")).toBe("[redacted]"); expect(warn).toHaveBeenCalledTimes(2);
     } finally { cards.stop(); }
+  });
+
+  it("redacts and neutralises a fresh handoff card while keeping the continued-below PATCH fixed", async () => {
+    vi.useFakeTimers(); const { client, calls, fetchImpl } = transport();
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    setZulipEditLimit("hardening-handoff", client.baseUrl, 180);
+    const cards = new ZulipProgressCards();
+    const update = (revision: number) => ({ toolName: "progress_card", params: { markdown: `${revision} ${key} ${wildcards}` }, result: { revision, steps: null } });
+    try {
+      cards.bind("hardening-handoff", { accountId: "hardening-handoff", client, enabled: () => true, conversation: { kind: "stream", stream: "4", topic: other } });
+      cards.accept(update(1), "hardening-handoff"); await vi.advanceTimersByTimeAsync(120_300);
+      expect(calls).toHaveLength(1);
+      cards.accept(update(2), "hardening-handoff"); await vi.advanceTimersByTimeAsync(300);
+      expect(fetchImpl.mock.calls.map(([, init]) => init?.method)).toEqual(["POST", "POST", "PATCH"]);
+      for (const call of calls.slice(0, 2)) {
+        expect(call.body.get("content")).toContain(`[redacted] ${neutral}`);
+        expect(call.body.get("content")).not.toContain("⚠️ A credential was removed");
+        expect(call.body.get("topic")).toBe("[redacted]");
+      }
+      expect(calls[2].path).toBe("/api/v1/messages/42");
+      expect(calls[2].body.get("content")).toBe("**Progress card** — continued below ↓");
+      cards.accept(update(3), "hardening-handoff"); await vi.advanceTimersByTimeAsync(300);
+      expect(calls[3].path).toBe("/api/v1/messages/43");
+      expect(calls[3].body.get("content")).toContain(`[redacted] ${neutral}`);
+    } finally { cards.stop(); setZulipEditLimit("hardening-handoff", client.baseUrl, undefined); }
   });
 
   it("neutralises poll body, widget heading and options in the sent payload", async () => {

@@ -637,6 +637,49 @@ async function pumpUntil(predicate: () => boolean | Promise<boolean>, timeoutMs 
 }
 
 describe("monitorZulipProvider", () => {
+  it.each([false, true])("reports connected before polling a %s resumed queue and after an empty poll", async resumed => {
+    vi.stubEnv("OPENCLAW_ALLOW_MULTI_GATEWAY", "");
+    enableDurableInboundJournal();
+    if (resumed) {
+      const { openZulipQueueCheckpoint } = await import("./queue-checkpoint.js");
+      const { fingerprintZulipQueueRegistration } = await import("./client.js");
+      await openZulipQueueCheckpoint(state.core.state, "default")!.save({ version: 1,
+        realmOrigin: new URL(state.account.baseUrl).origin, botUserId: "999",
+        registrationFingerprint: fingerprintZulipQueueRegistration({ eventTypes: ["message", "reaction"] }),
+        queueId: "healthy-saved", lastEventId: 0 });
+    }
+    const statusSink = vi.fn();
+    const controller = new AbortController();
+    let connectedBeforePoll = false;
+    getZulipEventsWithRetryMock.mockImplementationOnce(async () => {
+      connectedBeforePoll = statusSink.mock.calls.some(([patch]) => patch.connected === true);
+      statusSink.mockClear();
+      controller.abort();
+      return { result: "success", events: [] };
+    });
+    await runMonitorOnce(controller, undefined, { statusSink });
+    expect(connectedBeforePoll).toBe(true);
+    expect(statusSink).toHaveBeenCalledWith({ connected: true, lastConnectedAt: expect.any(Number) });
+    expect(registerZulipQueueMock).toHaveBeenCalledTimes(resumed ? 0 : 1);
+  });
+
+  it("reports connected after replacing an expired queue before polling it", async () => {
+    const controller = new AbortController();
+    const statusSink = vi.fn();
+    let connectedBeforeReplacementPoll = false;
+    getZulipEventsWithRetryMock.mockImplementationOnce(async () => {
+      statusSink.mockClear();
+      return { result: "error", code: "BAD_EVENT_QUEUE_ID", events: [] };
+    }).mockImplementationOnce(async () => {
+      connectedBeforeReplacementPoll = statusSink.mock.calls.some(([patch]) => patch.connected === true);
+      controller.abort();
+      return { result: "success", events: [] };
+    });
+    await runMonitorOnce(controller, undefined, { statusSink });
+    expect(connectedBeforeReplacementPoll).toBe(true);
+    expect(registerZulipQueueMock).toHaveBeenCalledTimes(2);
+  });
+
   it("keeps polling reactions and new messages while five dispatches wait for approval", async () => {
     vi.useFakeTimers();
     enableDurableInboundJournal();

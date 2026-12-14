@@ -2300,6 +2300,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
   const matchingCheckpoint = savedCheckpoint && savedCheckpoint.realmOrigin === checkpointIdentity.realmOrigin &&
     savedCheckpoint.botUserId === checkpointIdentity.botUserId && savedCheckpoint.registrationFingerprint === checkpointIdentity.registrationFingerprint;
   const queue = matchingCheckpoint ? savedCheckpoint! : await registerZulipQueue(client, registration);
+  opts.statusSink?.({ connected: true, lastConnectedAt: Date.now() });
   let queueId = queue.queueId;
   const connection = new ZulipConnection(account.accountId, client, opts.getConfig ?? (() => cfg), opts.abortSignal, cfg);
   let lastEventId = queue.lastEventId;
@@ -2339,6 +2340,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
   const replaceQueue = async () => {
     runtime.log?.("zulip: queue expired, gap unrecovered in Phase A; re-registering");
     const replacement = await registerZulipQueue(client, registration);
+    opts.statusSink?.({ connected: true, lastConnectedAt: Date.now() });
     queueId = replacement.queueId;
     lastEventId = replacement.lastEventId;
     await saveCheckpoint();
@@ -2867,12 +2869,10 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
 
         const events = response.events ?? [];
         runtime.log?.(`zulip: poll ok, ${events.length} events, lastEventId=${lastEventId}`);
-        if (events.length > 0) {
-          opts.statusSink?.({
-            connected: true,
-            lastConnectedAt: Date.now(),
-          });
-        }
+        opts.statusSink?.({
+          connected: true,
+          lastConnectedAt: Date.now(),
+        });
 
         if (events.length === 0) {
           await delay(200, opts.abortSignal);

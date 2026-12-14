@@ -437,6 +437,47 @@ in flight; live approver changes reset the delay, and successful restoration res
 it for the next failure. Disposal clears the reconciliation timer and cancels any
 in-flight hello restoration. No admin-scope escalation or queue restart is added.
 
+### Final review cycle: replay validity, retry and account invalidation
+
+The in-process Gateway owns approval state. A well-formed pending list, including
+`[]`, is authoritative; no corroborating response is required. A non-array or any
+entry without a nonempty string ID rejects the entire restore before claims or
+terminal cleanup. All represented kinds are validated before any cleanup begins.
+Rejected and malformed list responses use the existing capped exponential retry
+path; disposal cancels retries. Readiness becomes available through `onRestored`
+after a successful retry (the initial `restorationReady` promise remains a one-shot
+startup result).
+
+Every `clearAccount()` increments the account generation. Restoration captures it
+and rechecks it after async boundaries, including terminal generation lookup,
+reaction seeding and cleanup, with the same authority passed to durable claims and
+deletions. Clearing through account removal has the same effect without requiring
+observer disposal. An invalidated restore cannot publish readiness.
+
+Test-value audit for this diff:
+
+| Contract / primary boundary | Evidence and credible regression |
+| --- | --- |
+| Malformed lists / real restore | Seven response shapes assert rejection, preserved prompt and no Zulip or durable cleanup. Prevents a malformed array being treated as resolved approvals. Two already-rejected non-arrays remain controls. |
+| Authoritative empty lists / real observer + restore | Existing close and paused reconnect tests explicitly retain `[]` finalization; no resolver call. These two controls distinguish malformed data from authoritative absence. |
+| Restore retry / public observer + real restore | Rejected and malformed first responses recover on the next backoff tick, publish readiness and retain the pending prompt. Disposal control proves no later request. Existing construction tests own the complete capped-delay sequence. |
+| Account invalidation / real restore + removal entry point | Pauses records, list, claim and terminal lookup; clears without stopping observer and asserts no later claim, repopulation, edit, deletion or readiness. Fifth case uses `clearZulipAccountMonitorCaches(accountId, true)`. |
+
+Against `d1790a0`, these focused contracts yield 12 failures and five passing
+controls; all 17 pass after the fix. Fault-injected SDK/network collaborators prove
+the plugin's handling of those outcomes, not real-host atomicity or transport
+behavior. `restore()` has one production caller (observer hello); its new `false`
+cancellation result suppresses readiness there. No public config or SDK seam is
+added; the monitor removal entry point and durable authority APIs are unchanged.
+
+The construction-backoff test also replaces auto-advancing `vi.waitFor` calls with
+explicit attempt-completion promises. It asserts exact attempt timestamps for
+1/2/4/8/16/32/60/60-second delays, including no early attempt. This preserves the
+contract while removing fake-clock advancement during asynchronous completion.
+CI run 49370583974 supplied the Node 24.16.0 fail-before (`expected 6 to be 5`);
+the revised test passes 20 consecutive local runs on Node 26.13.1. Node 24 is not
+installed locally, so verification on that runtime remains a CI proof gap.
+
 No push, PR publication, package installation, live config edit, live gateway restart or live
 approval was performed by this worker. OG logs were read over SSH; live tests
 reported by Debbie provided the immutable-widget and stream-mention failures. Debbie owns publication and live-client verification. Check

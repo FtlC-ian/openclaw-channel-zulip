@@ -35,6 +35,22 @@ beforeEach(() => {
 afterEach(() => { vi.useRealTimers(); zulipApprovalReactions.clearAccount("default"); zulipApprovalReactions.clearAccount("other"); });
 
 describe("approval reaction control boundary", () => {
+  it.each([null, {}, [null], [{}], [{ id: 3 }], [{ id: "" }], [{ id: "req-1" }, {}]])("rejects the entire malformed Gateway list without cleanup: %j", async list => {
+    const record: DurableRecord = { kind: "approval", accountId: "default", scope: "hash", generation: "old", messageId: "10", id: "req-1", approvalKind: "exec", decisions: ["deny"], emojis: [["cross_mark", "deny"]], expiresAt: Date.now() + 60000 };
+    const claim = vi.spyOn(durableBindings, "claim").mockResolvedValue(record);
+    const records = vi.spyOn(durableBindings, "records").mockResolvedValue([{ key: 'approval:["default","10"]', record }]);
+    const remove = vi.spyOn(durableBindings, "remove").mockResolvedValue();
+    try {
+      await register();
+      request.mockClear();
+      claim.mockClear();
+      await expect(store.restore({ cfg, accountId: "default", client, request: async () => list })).rejects.toThrow("Invalid public approval replay list");
+      expect(request).not.toHaveBeenCalled();
+      expect(claim).not.toHaveBeenCalled();
+      expect(remove).not.toHaveBeenCalled();
+      expect(store.recognizesCommand({ accountId: "default", text: "/approve req-1 deny" })).toBe(true);
+    } finally { claim.mockRestore(); records.mockRestore(); remove.mockRestore(); }
+  });
   it.each(["system-agent", undefined, "other"])("restores supported approvals without inventing a list RPC for legacy kind %s", async approvalKind => {
     const valid: DurableRecord = { kind: "approval", accountId: "default", scope: "hash", generation: "old", messageId: "10", id: "req-1", approvalKind: "exec", decisions: ["allow-once", "deny"], emojis: [["check", "allow-once"]], expiresAt: Date.now() + 60000 };
     const unsupported = { ...valid, messageId: "11", id: "legacy", approvalKind } as DurableRecord;

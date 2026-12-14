@@ -2242,12 +2242,13 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
       }
     }
     const retryableNoDelivery = terminalError && !replyDeliveryCommitted;
-    const emptyTurn = dispatched && !terminalError && !deliveredReply && !replyDeliveryCommitted &&
+    const emptyTurn = dispatched && dispatchResult?.noVisibleReplyFallbackEligible === true &&
+      !terminalError && !deliveredReply && !replyDeliveryCommitted &&
       !dispatchResult?.observedReplyDelivery && !dispatchResult?.noVisibleReplyFallbackDelivered &&
       !dispatchResult?.deliberateSilentTerminalReply && !dispatchResult?.deferredToActiveRun &&
       !dispatchResult?.sendPolicyDenied && !dispatchResult?.beforeAgentRunBlocked;
     if (emptyTurn) {
-      runtime.error?.("zulip: dispatched turn completed without a visible reply or intentional silence");
+      runtime.log?.("zulip: warning: dispatched turn completed without a visible reply or intentional silence");
     }
     if (terminalError || emptyTurn) {
       await statusReactions.setError();

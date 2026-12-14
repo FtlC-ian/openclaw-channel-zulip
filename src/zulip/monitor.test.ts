@@ -2663,12 +2663,21 @@ describe("reaction continuation ingress", () => {
 
   it("warns without posting when a dispatched turn produces no visible output", async () => {
     state.account.config.reactions = { enabled: true, clearOnFinish: false, onStart: "", onSuccess: "check", onError: "warning" };
-    state.core.channel.reply.dispatchReplyWithBufferedBlockDispatcher.mockResolvedValueOnce({ counts: { tool: 0, block: 0, final: 0 } } as any);
+    state.core.channel.reply.dispatchReplyWithBufferedBlockDispatcher.mockResolvedValueOnce({ counts: { tool: 0, block: 0, final: 0 }, noVisibleReplyFallbackEligible: true } as any);
     state.pollResponses = [{ result: "success", events: [{ id: 1, type: "message", message: makeChannelMessage(48100) }] }];
     await runMonitorOnce();
     expect(state.addZulipReaction).toHaveBeenCalledWith(state.client, { messageId: "48100", emojiName: "warning" });
     expect(state.addZulipReaction).not.toHaveBeenCalledWith(state.client, { messageId: "48100", emojiName: "check" });
     expect(state.sendMessageZulip).not.toHaveBeenCalled();
+  });
+
+  it("keeps the done reaction when a pending continuation has no host fallback eligibility signal", async () => {
+    state.account.config.reactions = { enabled: true, clearOnFinish: false, onStart: "", onSuccess: "check", onError: "warning" };
+    state.core.channel.reply.dispatchReplyWithBufferedBlockDispatcher.mockResolvedValueOnce({ counts: { tool: 0, block: 0, final: 0 } } as any);
+    state.pollResponses = [{ result: "success", events: [{ id: 1, type: "message", message: makeChannelMessage(48200) }] }];
+    await runMonitorOnce();
+    expect(state.addZulipReaction).toHaveBeenCalledWith(state.client, { messageId: "48200", emojiName: "check" });
+    expect(state.addZulipReaction).not.toHaveBeenCalledWith(state.client, { messageId: "48200", emojiName: "warning" });
   });
 
   it.each([
@@ -2677,6 +2686,9 @@ describe("reaction continuation ingress", () => {
     { id: 48103, result: { noVisibleReplyFallbackDelivered: true } },
     { id: 48104, result: { deferredToActiveRun: "followup" } },
     { id: 48105, result: { settledReceipt: { anyVisibleDelivered: true } } },
+    { id: 48106, result: {} },
+    { id: 48107, result: { observedReplyDelivery: true, noVisibleReplyFallbackEligible: true } },
+    { id: 48108, result: { deliberateSilentTerminalReply: true, noVisibleReplyFallbackEligible: true } },
   ])("does not warn for a non-empty or intentionally silent host outcome: $result", async ({ id, result }) => {
     state.account.config.reactions = { enabled: true, clearOnFinish: false, onStart: "", onSuccess: "check", onError: "warning" };
     state.core.channel.reply.dispatchReplyWithBufferedBlockDispatcher.mockResolvedValueOnce(result as any);

@@ -1,5 +1,6 @@
 import { startZulipApprovalObserver, stripLeadingZulipApprovalBotMention, TARGET_TTL_MS, zulipApprovalReactions } from "./approval-reactions.js";
 import { resolveZulipApprovers } from "../approval-auth.js";
+import { resolveZulipDirectConversation } from "./direct-message.js";
 import { zulipProgressCards } from "./progress-card.js";
 import { fetchTopicHistory, resolveTopicHistoryConfig, shouldFetchTopicHistory } from "./topic-history.js";
 import { startDurableBindings, durableBindings, bindingScope, type DurableRecord } from "./durable-bindings.js";
@@ -47,6 +48,9 @@ import {
   fetchZulipSubscriptions,
   normalizeZulipBaseUrl,
   registerZulipQueue,
+  zulipEditLimit,
+  setZulipEditLimit,
+  getZulipEditLimit,
   getZulipEventsWithRetry,
   deleteZulipQueue,
   addZulipReaction,
@@ -905,7 +909,8 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
     const isDM = message.type === "private";
     const kind = isDM ? "dm" : "channel";
     const chatType = isDM ? "direct" : "channel";
-    const dmTargetIdentity = senderEmail || senderUserId;
+    const dmConversation = isDM ? resolveZulipDirectConversation(message, { id: String(botUserId), email: botEmail }) : undefined;
+    const dmTargetIdentity = dmConversation?.recipient ?? senderIdentity;
 
     let streamName = "";
     let streamId = "";
@@ -1314,7 +1319,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
         });
 
     // Bind only keys constructed by the v2 account-scoped routing helpers.
-    zulipProgressCards.bind(sessionKey, { accountId: account.accountId, client, conversation: questionConversation, enabled: () => resolveZulipAccount({ cfg: opts.getConfig?.() ?? cfg, accountId: account.accountId }).config.progressCard?.enabled === true, activeEmoji: () => resolveZulipAccount({ cfg: opts.getConfig?.() ?? cfg, accountId: account.accountId }).config.progressCard?.activeEmoji });
+    zulipProgressCards.bind(sessionKey, { accountId: account.accountId, client, logDebug: logVerboseMessage, conversation: questionConversation, enabled: () => resolveZulipAccount({ cfg: opts.getConfig?.() ?? cfg, accountId: account.accountId }).config.progressCard?.enabled === true, activeEmoji: () => resolveZulipAccount({ cfg: opts.getConfig?.() ?? cfg, accountId: account.accountId }).config.progressCard?.activeEmoji });
     const timestamp = message.timestamp ? message.timestamp * 1000 : undefined;
     const hasOpenQuestion = zulipQuestionZformStore.hasOpenQuestion({
       accountId: messageAccount.accountId, conversation: questionConversation,
@@ -1334,6 +1339,10 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
     const topicHistory = !hasOpenQuestion && !isDM && shouldFetchTopicHistory(historyConfig.mode, bodyText, hasPriorSession)
       ? await fetchTopicHistory({ client, accountId: messageAccount.accountId, streamId, topic, messageId,
           botUserId: String(botUserId), botEmail, config: historyConfig,
+          isSenderAuthorized: historyMessage => groupPolicy === "open" || (groupPolicy === "allowlist" && isSenderAllowed({
+            senderEmail: historyMessage.sender_email ?? "", senderUserId: String(historyMessage.sender_id ?? ""),
+            allowFrom: effectiveGroupAllowFrom,
+          })),
           placeholderTexts: [thinkingPlaceholderText, thinkingPlaceholderConfig?.errorText ?? ""], log: message => runtime.log?.(message) })
       : undefined;
     const attachmentNote = skippedAttachments
@@ -1879,7 +1888,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
     });
 
     const typingParams = isDM
-      ? { op: "start" as const, type: "direct" as const, to: [Number(message.sender_id)] }
+      ? { op: "start" as const, type: "direct" as const, to: dmConversation!.userIds }
       : streamId
         ? { op: "start" as const, type: "stream" as const, streamId: Number(streamId), topic }
         : null;
@@ -1900,7 +1909,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
         logTypingFailure({
           log: logVerboseMessage,
           channel: "zulip",
-          target: isDM ? senderIdentity : `stream:${streamId}:${topic}`,
+          target: isDM ? dmTargetIdentity : `stream:${streamId}:${topic}`,
           error: err,
         });
       },
@@ -1908,7 +1917,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
         logTypingFailure({
           log: logVerboseMessage,
           channel: "zulip",
-          target: isDM ? senderIdentity : `stream:${streamId}:${topic}`,
+          target: isDM ? dmTargetIdentity : `stream:${streamId}:${topic}`,
           error: err,
         });
       },
@@ -2052,6 +2061,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
     };
 
     let dispatchError: unknown;
+    let dispatched = false;
     let dispatchResult:
       | {
           queuedFinal?: boolean;
@@ -2182,6 +2192,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
         }),
       );
       logChannelTurnResultDiagnostic(turnResult);
+      dispatched = turnResult.dispatched;
       dispatchResult = turnResult.dispatched ? turnResult.dispatchResult : undefined;
     } catch (err) {
       dispatchError = err;
@@ -2268,7 +2279,15 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
       }
     }
     const retryableNoDelivery = terminalError && !replyDeliveryCommitted;
-    if (terminalError) {
+    const emptyTurn = dispatched && dispatchResult?.noVisibleReplyFallbackEligible === true &&
+      !terminalError && !deliveredReply && !replyDeliveryCommitted &&
+      !dispatchResult?.observedReplyDelivery && !dispatchResult?.noVisibleReplyFallbackDelivered &&
+      !dispatchResult?.deliberateSilentTerminalReply && !dispatchResult?.deferredToActiveRun &&
+      !dispatchResult?.sendPolicyDenied && !dispatchResult?.beforeAgentRunBlocked;
+    if (emptyTurn) {
+      runtime.log?.("zulip: warning: dispatched turn completed without a visible reply or intentional silence");
+    }
+    if (terminalError || emptyTurn) {
       await statusReactions.setError();
     } else {
       await statusReactions.setDone();
@@ -2281,7 +2300,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
       return abortOutcome();
     }
     if (messageAccount.config.reactions?.clearOnFinish !== false) {
-      const terminalHoldMs = terminalError
+      const terminalHoldMs = terminalError || emptyTurn
         ? (statusReactionConfig.timing?.errorHoldMs ?? DEFAULT_TIMING.errorHoldMs)
         : (statusReactionConfig.timing?.doneHoldMs ?? DEFAULT_TIMING.doneHoldMs);
       terminalCleanupTimer = setTimeout(() => {
@@ -2349,7 +2368,8 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
   if (continuityMode === "non-resumable" && checkpointStore) await checkpointStore.disable();
   const matchingCheckpoint = savedCheckpoint && savedCheckpoint.realmOrigin === checkpointIdentity.realmOrigin &&
     savedCheckpoint.botUserId === checkpointIdentity.botUserId && savedCheckpoint.registrationFingerprint === checkpointIdentity.registrationFingerprint;
-  const queue = matchingCheckpoint ? savedCheckpoint! : await registerZulipQueue(client, registration);
+  if (matchingCheckpoint) setZulipEditLimit(account.accountId, client.baseUrl, zulipEditLimit(savedCheckpoint!.realmMessageContentEditLimitSeconds));
+  const queue = matchingCheckpoint ? savedCheckpoint! : await registerZulipQueue(client, registration, account.accountId);
   opts.statusSink?.({ connected: true, lastConnectedAt: Date.now() });
   let queueId = queue.queueId;
   const connection = new ZulipConnection(account.accountId, client, opts.getConfig ?? (() => cfg), opts.abortSignal, cfg);
@@ -2365,7 +2385,8 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
       savedCheckpoint.registrationFingerprint === checkpointIdentity.registrationFingerprint) return true;
     while (!opts.abortSignal?.aborted) {
       try {
-        const value = { ...checkpointIdentity, queueId, lastEventId };
+        const limit = getZulipEditLimit(account.accountId, client.baseUrl);
+        const value = { ...checkpointIdentity, queueId, lastEventId, ...(limit === undefined ? {} : { realmMessageContentEditLimitSeconds: limit }) };
         await checkpointStore!.save(value, savedCheckpoint?.queueId);
         savedCheckpoint = value;
         unsavedPrefixEvents = 0;
@@ -2389,7 +2410,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
   await saveCheckpoint();
   const replaceQueue = async () => {
     runtime.log?.("zulip: queue expired, gap unrecovered in Phase A; re-registering");
-    const replacement = await registerZulipQueue(client, registration);
+    const replacement = await registerZulipQueue(client, registration, account.accountId);
     opts.statusSink?.({ connected: true, lastConnectedAt: Date.now() });
     queueId = replacement.queueId;
     lastEventId = replacement.lastEventId;
@@ -2878,7 +2899,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
     const reconcile = async (operation: () => Promise<void>) => {
       try { await operation(); } catch (error) { runtime.error?.(`zulip: durable binding reconciliation failed (retained for retry): ${String(error)}`); }
     };
-    await reconcile(() => zulipProgressCards.restore({ accountId: account.accountId, client, enabled: () => !opts.abortSignal?.aborted && resolveZulipAccount({ cfg: opts.getConfig?.() ?? cfg, accountId: account.accountId }).config.progressCard?.enabled === true, activeEmoji: () => resolveZulipAccount({ cfg: opts.getConfig?.() ?? cfg, accountId: account.accountId }).config.progressCard?.activeEmoji }));
+    await reconcile(() => zulipProgressCards.restore({ accountId: account.accountId, client, logDebug: logVerboseMessage, enabled: () => !opts.abortSignal?.aborted && resolveZulipAccount({ cfg: opts.getConfig?.() ?? cfg, accountId: account.accountId }).config.progressCard?.enabled === true, activeEmoji: () => resolveZulipAccount({ cfg: opts.getConfig?.() ?? cfg, accountId: account.accountId }).config.progressCard?.activeEmoji }));
     await reconcile(async () => {
     for (const { key, record } of await durableBindings.records(account.accountId, client)) {
       if (record.kind !== "draft") continue;
@@ -2888,7 +2909,9 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
     });
     await reconcile(() => zulipQuestionZformStore.restore({ cfg, accountId: account.accountId, client, hostVersion: core.version }));
     const approvalObserver = await startZulipApprovalObserver({
-      cfg, accountId: account.accountId, zulipClient: client, abortSignal: opts.abortSignal,
+      cfg, getConfig: opts.getConfig, accountId: account.accountId, zulipClient: client, abortSignal: opts.abortSignal,
+      onUnavailable: () => { approvalRestorationReady = false; },
+      onWarning: (message) => runtime.log?.(`warning: ${message}`),
       onRestored: () => {
         approvalRestorationReady = true;
         for (const id of heldApprovalReplayIds) {

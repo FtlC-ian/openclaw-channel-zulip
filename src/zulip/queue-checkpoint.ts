@@ -7,6 +7,7 @@ export type ZulipQueueCheckpoint = {
   registrationFingerprint: string;
   queueId: string;
   lastEventId: number;
+  realmMessageContentEditLimitSeconds?: number | null;
 };
 
 export function openZulipQueueCheckpoint(state: unknown, accountId: string) {

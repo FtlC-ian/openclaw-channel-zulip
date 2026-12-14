@@ -6,7 +6,7 @@ import {
   type OpenClawConfig,
 } from "./sdk.js";
 import { resolveZulipAccount, resolveZulipRuntimeAccount } from "./zulip/accounts.js";
-import { createZulipClient, normalizeZulipBaseUrl, resolveZulipStreamId } from "./zulip/client.js";
+import { createZulipClient, normalizeZulipBaseUrl, resolveZulipPrivateRecipient, resolveZulipStreamId } from "./zulip/client.js";
 import { resolveZulipDestination } from "./zulip/destination.js";
 import { canonicalizeZulipTopic, ZULIP_TOPIC_CASE_VERSION } from "./zulip/topic-case.js";
 
@@ -167,6 +167,12 @@ export async function resolveZulipOutboundSessionRoute(
   if (target.kind === "user") {
     if (!account.baseUrl || !account.email) {
       return null;
+    }
+    if (target.email.startsWith("group:")) {
+      const runtimeAccount = await resolveZulipRuntimeAccount({ cfg: params.cfg, accountId: params.accountId });
+      if (!runtimeAccount.apiKey) throw new Error("Zulip API key required to resolve a group DM");
+      const client = createZulipClient({ baseUrl: account.baseUrl, email: account.email, apiKey: runtimeAccount.apiKey });
+      target.email = await resolveZulipPrivateRecipient(client, target.email);
     }
     const peer = {
       kind: "direct" as const,

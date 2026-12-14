@@ -640,12 +640,37 @@ remove that core limit.
 ### Direct-message isolation and rotation
 
 Zulip DMs always use an isolated OpenClaw session keyed by agent, channel,
-normalized account id, Zulip realm, bot identity, and sender identity. This
+normalized account id, Zulip realm, bot identity, and DM conversation identity. This
 remains enforced when the global `session.dmScope` is `main`; explicit identity
 links do not merge Zulip DM sessions.
 
-The isolated key format replaces older Zulip DM keys. After upgrading, each DM
-starts a fresh session on its first message. Existing transcripts remain on disk
+A private message with more than one participant other than this bot is a group
+DM. Its peer and isolated session use the sorted, deduplicated participant user IDs
+(excluding only this bot account), rather than whoever spoke last. Other bots
+count as ordinary participants. Self is matched by user ID, with email used only
+when that ID is absent. Zulip's documented
+[`display_recipient` objects](https://zulip.com/api/get-messages#response-messages-display_recipient)
+contain `id`, `email`, `full_name`, and `is_mirror_dummy`, not `is_bot`.
+Different groups cannot share a 1:1
+session; existing 1:1 sender-based keys remain unchanged.
+
+The group destination format is `user:group:123,456` (`dm:group:123,456` is an
+alias). IDs must be positive safe integers; parsing sorts and deduplicates them
+and requires at least two. The message tool and actions accept this format.
+Explicit targets are resolved against the selected account's own bot user ID
+before routing, binding, or delivery. Including that ID does not change the group
+identity; if removing it leaves one participant, the target becomes that user's
+ordinary 1:1 target, and a self-only target is rejected.
+Replies, placeholders, progress cards, question polls and typing indicators reach
+all group participants using Zulip's private-recipient ID list. Question answers,
+reaction continuations and durable replay retain the same group identity.
+`dmPolicy`, `allowFrom`, pairing and approval authority still apply to the
+individual sender, never to the group: an unauthorized sender gets no group
+reply (pairing instructions, when applicable, go privately to that sender).
+
+When upgrading from legacy shared-key versions, this isolated key format replaces
+older Zulip DM keys. Each DM starts a fresh session on its first message.
+Existing transcripts remain on disk
 under their old keys but are not imported, because importing a previously shared
 session could copy another sender's context into the isolated session.
 
@@ -691,6 +716,10 @@ does not reset it. Ask explicitly about earlier discussion after compaction.
 
 Only the exact current stream id and topic are queried with this account's Zulip
 credentials. Returned records are independently checked for matching scope.
+Only senders authorized by the triggering message's effective group allowlist
+(groupAllowFrom, falling back to allowFrom), plus the bot's own messages, are
+included. groupPolicy "open" permits everyone; unauthorized senders are omitted
+entirely, not redacted. Pairing-store approvals do not widen history access.
 Selection is newest first, strictly before the triggering message, within the
 age window. At most 2 × maxMessages + 1 records are fetched (maximum 201), so
 widget-heavy topics can yield fewer than maxMessages. Missing/future timestamps
@@ -819,6 +848,15 @@ Set `channels.zulip.progressCard.enabled: true` (or under an account) to mirror
 the agent's core `progress_card` calls into one editable message per conversation.
 It is off by default and independent of the per-turn `streaming.mode: "progress"` draft.
 Cards show markdown and ordered ✅ / ▶ / ◻ steps; clearing leaves a short inert state.
+On an update within 60 seconds of the realm's message edit limit, the plugin
+posts a fresh card and marks the old one “continued below ↓” when still editable.
+The minute of headroom allows for network and scheduling delays; for limits of
+120 seconds or less, proactive handoff is disabled and reactive replacement remains.
+Idle cards and unchanged updates never rotate.
+The limit comes from queue registration and refreshes when the queue is replaced; if unknown,
+the plugin assumes Zulip's 600-second default. An unlimited realm never rotates
+proactively. Older recovered cards without a recorded creation time retain the
+reactive replacement behavior. A failed continuation edit is best-effort.
 Set `channels.zulip.progressCard.activeEmoji: "waiting"` (or
 `channels.zulip.accounts.<accountId>.progressCard.activeEmoji`) to replace ▶ with
 `:waiting:` for the in-progress step. Use a simple emoji name without colons
@@ -836,7 +874,7 @@ reload is deferred while runs are active, saving the setting is not proof that
 the running channel has applied it. See [the MCP coverage audit](docs/progress-card-mcp-coverage.md).
 
 Restart records use the public plugin state store and contain only identifiers,
-conversation topics, hashes and revision floors, never message content or credentials.
+conversation topics, message creation timestamps, hashes and revision floors, never message content or credentials.
 They share a bounded 40-record budget across accounts (legacy hosts reserve 950
 of the 1000 plugin-state rows for ingress); records expire after 30 days.
 Pending approval controls are rebound from the public pending lists. Native

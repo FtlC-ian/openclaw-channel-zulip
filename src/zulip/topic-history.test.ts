@@ -13,6 +13,7 @@ function harness(messages: ZulipMessage[]) {
   const client = createZulipClient({ baseUrl: "https://zulip.test", email: "bot@test", apiKey: "test", fetchImpl });
   return { fetchImpl, params: { client, accountId: "default", streamId: "18", topic: "history-test", messageId: "100",
     botUserId: "9", botEmail: "bot@test", placeholderTexts: ["Custom thinking"],
+    isSenderAuthorized: () => true,
     config: resolveTopicHistoryConfig({ mode: "always" }), log: vi.fn() } };
 }
 const rows = (block: string) => JSON.parse(block.split("\n").slice(2, -1).join("\n"));

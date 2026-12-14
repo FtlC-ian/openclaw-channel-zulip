@@ -3,7 +3,7 @@ import type { ZulipClient } from "./client.js";
 import { deleteKeyedStoreIf, updateKeyedStore, type ConditionalStore, type StateAuthority } from "./keyed-store.js";
 export type DurableRecord = {
   kind: "approval" | "question" | "draft" | "card"; accountId: string; scope: string; generation: string;
-  messageId: string; companionId?: string; sessionKey?: string; revision?: number; hash?: string;
+  messageId: string; companionId?: string; sessionKey?: string; revision?: number; hash?: string; messageCreatedAt?: number;
   id?: string; approvalKind?: "exec" | "plugin"; decisions?: string[]; emojis?: [string, string][];
   nonce?: string; senderHash?: string; optionHashes?: string[]; expiresAt: number;
   terminalState?: "reserved" | "source-deleted";
@@ -79,8 +79,11 @@ export class DurableBindings {
   async current(key: string, record: DurableRecord): Promise<boolean> {
     const store = await this.open(); return !store || (await store.lookup(key))?.generation === record.generation;
   }
-  async remove(key: string, record: DurableRecord): Promise<void> {
-    const store = await this.open(); if (store) await deleteKeyedStoreIf(store, key, current => current.generation === record.generation);
+  async remove(key: string, record: DurableRecord, isCurrent?: () => boolean): Promise<void> {
+    const authority = isCurrent ? { assertCurrent: () => { if (!isCurrent()) throw new Error("Durable binding removal is no longer current"); } } : undefined;
+    const store = await this.open(authority);
+    if (!store || isCurrent && !isCurrent()) return;
+    await deleteKeyedStoreIf(store, key, current => (!isCurrent || isCurrent()) && current.generation === record.generation);
   }
   async records(accountId: string, client: ZulipClient): Promise<{ key: string; record: DurableRecord }[]> {
     const store = await this.open(); if (!store) return [];

@@ -1,4 +1,6 @@
 import { validateZulipResourceId } from "./resource-id.js";
+import { parseZulipGroupRecipient } from "./direct-message.js";
+import { parseZulipTarget } from "./destination.js";
 import { createHash } from "node:crypto";
 
 export type ZulipClient = {
@@ -8,6 +10,38 @@ export type ZulipClient = {
   request: <T>(path: string, init?: RequestInit) => Promise<T>;
   log?: ZulipRequestLogger;
 };
+
+const ZULIP_EDIT_WINDOW_MARGIN_SECONDS = 60;
+const zulipEditLimits = new Map<string, number | null>();
+
+function editLimitKey(accountId: string, baseUrl: string): string {
+  return JSON.stringify([accountId, normalizeZulipBaseUrl(baseUrl)]);
+}
+
+export function setZulipEditLimit(accountId: string, baseUrl: string, limit: number | null | undefined): void {
+  const key = editLimitKey(accountId, baseUrl);
+  zulipEditLimits.delete(key);
+  if (limit === undefined) return;
+  if (zulipEditLimits.size >= 1000) zulipEditLimits.delete(zulipEditLimits.keys().next().value!);
+  zulipEditLimits.set(key, limit);
+}
+
+export function getZulipEditLimit(accountId: string, baseUrl: string): number | null | undefined {
+  return zulipEditLimits.get(editLimitKey(accountId, baseUrl));
+}
+
+export function shouldHandoffZulipMessage(accountId: string, baseUrl: string, createdAt: number | undefined): boolean {
+  const limit = getZulipEditLimit(accountId, baseUrl);
+  if (limit === null || createdAt === undefined) return false;
+  const seconds = limit ?? 600;
+  if (seconds <= 2 * ZULIP_EDIT_WINDOW_MARGIN_SECONDS) return false;
+  return Date.now() - createdAt >= (seconds - ZULIP_EDIT_WINDOW_MARGIN_SECONDS) * 1000;
+}
+
+export function zulipEditLimit(value: unknown): number | null | undefined {
+  if (value === null || value === 0) return null; // Zulip before 6.0 represented unlimited as 0.
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+}
 
 const zulipErrorClassification = Symbol("zulipErrorClassification");
 type ZulipErrorClassification = "bad-queue" | "other-coded" | "uncoded";
@@ -92,7 +126,7 @@ export type ZulipMessage = {
   timestamp?: number | null;
   type?: "stream" | "private" | string | null;
   stream_id?: string | null;
-  display_recipient?: string | Array<{ id: number; email: string; full_name: string }> | null;
+  display_recipient?: string | Array<{ id?: number; email: string; full_name: string }> | null;
   subject?: string | null;
   recipient_id?: string | null;
 };
@@ -175,6 +209,26 @@ function prepareZulipRequestHeaders(init?: RequestInit, authHeader?: string): He
   return headers;
 }
 
+async function withZulipRequestDeadline<T>(
+  path: string,
+  init: RequestInit | undefined,
+  work: (init: RequestInit) => Promise<T>,
+): Promise<T> {
+  init?.signal?.throwIfAborted();
+  const method = (init?.method ?? "GET").toUpperCase();
+  // Polling owns its longer timeout; multipart transfers may legitimately exceed 30 seconds.
+  if ((method === "GET" && /^\/?events(?:\?|$)/.test(path)) ||
+    (method === "POST" && /^\/?user_uploads(?:\?|$)/.test(path))) return work(init ?? {});
+  const controller = new AbortController();
+  const signal = init?.signal ? AbortSignal.any([init.signal, controller.signal]) : controller.signal;
+  const timer = setTimeout(() => controller.abort(new DOMException("Zulip request timed out after 30000ms", "TimeoutError")), 30000);
+  try {
+    return await work({ ...init, signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function readZulipErrorDetails(res: Response): Promise<{ detail: string; code?: string }> {
   const contentType = res.headers.get("content-type") ?? "";
   if (contentType.includes("application/json")) {
@@ -207,10 +261,10 @@ export function createZulipClient(params: {
   const authHeader = Buffer.from(`${email}:${apiKey}`).toString("base64");
   const fetchImpl = params.fetchImpl ?? fetch;
 
-  const request = async <T>(path: string, init?: RequestInit): Promise<T> => {
+  const request = async <T>(path: string, init?: RequestInit): Promise<T> => withZulipRequestDeadline(path, init, async requestInit => {
     const url = buildZulipApiUrl(baseUrl, path);
     const headers = prepareZulipRequestHeaders(init, authHeader);
-    const res = await fetchImpl(url, { ...init, headers });
+    const res = await fetchImpl(url, { ...requestInit, headers });
     if (!res.ok) {
       const { detail, code } = await readZulipErrorDetails(res);
       const error = new Error(
@@ -222,7 +276,7 @@ export function createZulipClient(params: {
       throw error;
     }
     return (await res.json()) as T;
-  };
+  });
 
   return { baseUrl, authHeader, fetchImpl, request, log: params.log };
 }
@@ -277,19 +331,28 @@ export async function zulipRequestWithRetry<T>(
   const retryStatuses = new Set(options?.retryStatuses ?? [429, 502, 503, 504]);
   const rateLimitDelayMs = options?.rateLimitDelayMs ?? baseDelayMs;
   const method = init?.method ?? "GET";
+  const canRetryAmbiguousFailure = ["GET", "HEAD", "DELETE", "OPTIONS", "PUT"].includes(method.toUpperCase());
 
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
     init?.signal?.throwIfAborted();
     const url = buildZulipApiUrl(client.baseUrl, path);
     const headers = prepareZulipRequestHeaders(init, client.authHeader);
 
-    let res: Response;
+    let response: { res: Response; payload?: T; detail?: string; code?: string };
+    let responseReceived = false;
+    let requestSignal: AbortSignal | null | undefined;
     try {
-      res = await client.fetchImpl(url, { ...init, headers });
+      response = await withZulipRequestDeadline(path, init, async requestInit => {
+        requestSignal = requestInit.signal;
+        const res = await client.fetchImpl(url, { ...requestInit, headers });
+        responseReceived = true;
+        return res.ok ? { res, payload: (await res.json()) as T }
+          : { res, ...await readZulipErrorDetails(res) };
+      });
     } catch (err) {
       if (init?.signal?.aborted) throw err;
       const errorText = err instanceof Error ? err.message : String(err);
-      if (attempt >= maxRetries) {
+      if (responseReceived || (!canRetryAmbiguousFailure && (requestSignal?.aborted || !isConnectPhaseError(err))) || attempt >= maxRetries) {
         client.log?.failure?.({ path, method, attempt, maxRetries, error: errorText });
         throw err;
       }
@@ -301,13 +364,13 @@ export async function zulipRequestWithRetry<T>(
       continue;
     }
 
+    const { res, detail, code } = response;
     if (res.ok) {
-      return (await res.json()) as T;
+      return response.payload as T;
     }
 
     const status = res.status;
     const retryAfterMs = resolveRetryAfterMs(res);
-    const { detail, code } = await readZulipErrorDetails(res);
     const error = new Error(
       `Zulip API ${status} ${res.statusText}: ${detail || "unknown error"}`,
     ) as Error & { status?: number; retryAfterMs?: number };
@@ -351,6 +414,24 @@ export async function zulipRequestWithRetry<T>(
   throw new Error("Zulip API request failed after retries");
 }
 
+function isConnectPhaseError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  // Undici fetch wraps connector errors in TypeError.cause; generic fetch failures are ambiguous.
+  const transportError = error instanceof TypeError && error.cause instanceof Error ? error.cause : error;
+  // Happy-eyeballs (autoSelectFamily) reports one AggregateError whose nested errors carry the
+  // per-address connect failures. It is connect-phase only if every attempt failed before connecting.
+  const nested = (transportError as Error & { errors?: unknown }).errors;
+  if (Array.isArray(nested) && nested.length > 0) return nested.every(isConnectFailure);
+  return isConnectFailure(transportError);
+}
+
+function isConnectFailure(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const { code, syscall } = error as Error & { code?: string; syscall?: string };
+  return ["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "UND_ERR_CONNECT_TIMEOUT"].includes(code ?? "") ||
+    (code === "ETIMEDOUT" && syscall === "connect");
+}
+
 export async function fetchZulipMe(client: ZulipClient): Promise<ZulipUser> {
   const payload = await client.request<
     ZulipApiResponse & {
@@ -386,6 +467,24 @@ export async function fetchZulipUser(client: ZulipClient, userId: string, option
     ...(user?.is_active === undefined ? {} : { is_active: user.is_active }),
     ...(user?.bot_owner_id === undefined ? {} : { bot_owner_id: user.bot_owner_id }),
   };
+}
+
+export async function resolveZulipPrivateRecipient(client: ZulipClient, recipient: string): Promise<string> {
+  const group = parseZulipGroupRecipient(recipient);
+  if (!group) return recipient;
+  const self = await fetchZulipMe(client);
+  validateZulipResourceId(self.id, "bot userId");
+  const participants = group.filter(id => String(id) !== self.id);
+  if (participants.length === 0) throw new Error("Zulip group DM has no recipients other than this bot");
+  if (participants.length === 1) {
+    const user = await fetchZulipUser(client, String(participants[0]));
+    const target = parseZulipTarget(`user:${user.email?.trim() ?? ""}`);
+    if (target.kind !== "user" || target.email.startsWith("group:")) {
+      throw new Error("Zulip group DM collapse requires a valid user email");
+    }
+    return target.email;
+  }
+  return `group:${participants.join(",")}`;
 }
 
 export async function fetchZulipUsers(client: ZulipClient): Promise<ZulipUser[]> {
@@ -451,6 +550,7 @@ export function zulipQueueRegistrationBody(params: ZulipQueueRegistration): URLS
   const body = new URLSearchParams();
   const eventTypes = [...(params.eventTypes ?? ["message"])].sort();
   body.set("event_types", JSON.stringify(eventTypes));
+  body.set("fetch_event_types", JSON.stringify([...new Set([...eventTypes, "realm"])].sort()));
   // Zulip requires notification_settings_null when capabilities are provided;
   // false preserves its default notification format while enabling empty topics.
   body.set("client_capabilities", JSON.stringify({ notification_settings_null: false, empty_topic_name: true }));
@@ -463,20 +563,24 @@ export function zulipQueueRegistrationBody(params: ZulipQueueRegistration): URLS
 }
 
 export function fingerprintZulipQueueRegistration(params: ZulipQueueRegistration): string {
-  return createHash("sha256").update(zulipQueueRegistrationBody(params).toString()).digest("hex");
+  const body = zulipQueueRegistrationBody(params);
+  // Initial-state fields do not change which events an existing queue receives.
+  body.delete("fetch_event_types");
+  return createHash("sha256").update(body.toString()).digest("hex");
 }
 
-export async function registerZulipQueue(client: ZulipClient, params: ZulipQueueRegistration
+export async function registerZulipQueue(client: ZulipClient, params: ZulipQueueRegistration, accountId = "default"
 ): Promise<{ queueId: string; lastEventId: number; idleTimeoutSeconds?: number }> {
   const body = zulipQueueRegistrationBody(params);
 
   const payload = await client.request<
-    ZulipApiResponse & { queue_id?: string; last_event_id?: number; idle_queue_timeout_secs?: number }
+    ZulipApiResponse & { queue_id?: string; last_event_id?: number; idle_queue_timeout_secs?: number; realm_message_content_edit_limit_seconds?: unknown }
   >("/register", { method: "POST", body: body.toString() });
   assertSuccess(payload, "Zulip /register failed");
   if (!payload.queue_id) {
     throw new Error("Zulip /register missing queue_id");
   }
+  setZulipEditLimit(accountId, client.baseUrl, zulipEditLimit(payload.realm_message_content_edit_limit_seconds));
   return {
     queueId: payload.queue_id,
     lastEventId: payload.last_event_id ?? -1,
@@ -633,7 +737,13 @@ export async function sendZulipPrivateMessage(
     maxRetries?: number;
   },
 ): Promise<{ id?: number }> {
-  const recipients = Array.isArray(params.to) ? params.to : [params.to];
+  let recipients: string[] | number[];
+  if (Array.isArray(params.to)) {
+    recipients = params.to;
+  } else {
+    const recipient = await resolveZulipPrivateRecipient(client, params.to);
+    recipients = parseZulipGroupRecipient(recipient) ?? [recipient];
+  }
   const body = new URLSearchParams({
     type: "private",
     to: JSON.stringify(recipients),

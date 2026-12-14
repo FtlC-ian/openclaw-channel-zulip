@@ -1,3 +1,5 @@
+import { parseZulipGroupRecipient } from "./direct-message.js";
+
 export type ZulipTarget =
   | { kind: "stream"; stream: string; topic?: string }
   | { kind: "user"; email: string };
@@ -72,6 +74,8 @@ export function parseZulipTarget(raw: string): ZulipTarget {
     if (!email) {
       throw new Error("Email is required for Zulip direct messages");
     }
+    const group = parseZulipGroupRecipient(email);
+    if (group) return { kind: "user", email: `group:${group.join(",")}` };
     if (!isCanonicalDmEmail(email)) {
       throw new Error("Invalid Zulip direct-message target; expected an email address");
     }

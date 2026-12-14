@@ -82,7 +82,83 @@ export function stripLeadingZulipApprovalBotMention(text: string, bot: { userId?
   return trimmed.slice(match[0].length);
 }
 
-export async function startZulipApprovalObserver(params: { cfg: OpenClawConfig; accountId: string; zulipClient?: ZulipClient; abortSignal?: AbortSignal; onRestored?: () => void; onError: (error: unknown) => void }): Promise<(() => void) & { restorationReady: Promise<boolean> }> {
+const warnedObserverScopes = new Set<string>();
+
+type ApprovalObserverParams = { cfg: OpenClawConfig; getConfig?: () => OpenClawConfig; accountId: string; zulipClient?: ZulipClient; abortSignal?: AbortSignal; onRestored?: () => void; onUnavailable?: () => void; onWarning?: (message: string) => void; onError: (error: unknown) => void };
+
+export async function startZulipApprovalObserver(params: ApprovalObserverParams): Promise<(() => void) & { restorationReady: Promise<boolean> }> {
+  let active: { controller: AbortController; stop?: () => void } | undefined;
+  let approversKey: string | undefined;
+  let retryAt = 0;
+  let retryDelayMs = 1000;
+  let stopped = params.abortSignal?.aborted ?? false;
+  const reportError = (error: unknown) => {
+    const scope = String(error).match(/missing scope: (operator\.[\w.]+)/u)?.[1];
+    if (!scope) { params.onError(error); return; }
+    if (warnedObserverScopes.has(scope)) return;
+    warnedObserverScopes.add(scope);
+    params.onWarning?.(`zulip: approval terminal observer unavailable: missing scope: ${scope}. Ask the Gateway operator to check the failing RPC in the Gateway request log, repair plugin/host compatibility, then restart the Zulip channel (see docs/APPROVAL_REACTIONS.md). Held approval controls remain pending for up to 24 hours; no admin scope is requested.`);
+  };
+  const reconcile = async () => {
+    if (stopped) return;
+    const cfg = params.getConfig?.() ?? params.cfg;
+    const approvers = resolveZulipApprovers(cfg, params.accountId);
+    const key = JSON.stringify([...approvers].sort());
+    if (key !== approversKey) {
+      approversKey = key;
+      retryAt = 0;
+      retryDelayMs = 1000;
+      active?.controller.abort();
+      active?.stop?.();
+      active = undefined;
+      params.onUnavailable?.();
+    }
+    if (!approvers.length || active || Date.now() < retryAt) return;
+    const current = { controller: new AbortController(), stop: undefined as (() => void) | undefined };
+    active = current;
+    const retry = () => {
+      if (active !== current || current.controller.signal.aborted) return;
+      current.controller.abort();
+      current.stop?.();
+      active = undefined;
+      retryAt = Date.now() + retryDelayMs;
+      retryDelayMs = Math.min(60_000, retryDelayMs * 2);
+      params.onUnavailable?.();
+    };
+    try {
+      const observer = await connectZulipApprovalObserver({ ...params, cfg, abortSignal: current.controller.signal,
+        onError: reportError,
+        onReconnectPaused: retry,
+        onRestored: () => {
+          if (current.controller.signal.aborted) return;
+          retryDelayMs = 1000;
+          retryAt = 0;
+          params.onRestored?.();
+        },
+      });
+      current.stop = observer;
+      if (current.controller.signal.aborted) observer();
+      return observer;
+    } catch (error) { if (!current.controller.signal.aborted) { retry(); reportError(error); } }
+  };
+  const stop = () => {
+    stopped = true;
+    clearInterval(timer);
+    active?.controller.abort();
+    active?.stop?.();
+    params.abortSignal?.removeEventListener("abort", stop);
+  };
+  const timer = setInterval(() => { void reconcile().catch(reportError); }, 1000);
+  timer.unref?.();
+  params.abortSignal?.addEventListener("abort", stop, { once: true });
+  try {
+    const initial = await reconcile();
+    if (stopped) stop();
+    return Object.assign(stop, { restorationReady: initial?.restorationReady ?? Promise.resolve(false) });
+  } catch (error) { stop(); throw error; }
+}
+
+async function connectZulipApprovalObserver(params: ApprovalObserverParams & { onReconnectPaused: () => void }): Promise<(() => void) & { restorationReady: Promise<boolean> }> {
   if (params.abortSignal?.aborted) return Object.assign(() => {}, { restorationReady: Promise.resolve(false) });
   if (!resolveZulipApprovers(params.cfg, params.accountId).length) return Object.assign(() => {}, { restorationReady: Promise.resolve(false) });
   const { createOperatorApprovalsGatewayClient, startGatewayClientWhenEventLoopReady } = await import("openclaw/plugin-sdk/gateway-runtime");
@@ -92,18 +168,36 @@ export async function startZulipApprovalObserver(params: { cfg: OpenClawConfig; 
   const cancel = () => settle(false);
   params.abortSignal?.addEventListener("abort", cancel, { once: true });
   void restorationReady.then(() => { clearTimeout(timer); params.abortSignal?.removeEventListener("abort", cancel); });
+  let restoration: AbortController | undefined;
+  const unavailable = () => {
+    restoration?.abort();
+    settle(false);
+    if (!params.abortSignal?.aborted) params.onUnavailable?.();
+  };
   const client = await createOperatorApprovalsGatewayClient({
     config: params.cfg, clientDisplayName: "Zulip approval terminal observer",
-    onEvent: (event) => { void zulipApprovalReactions.observeTerminal(params.accountId, event).catch(params.onError); },
-    onConnectError: (error) => { settle(false); params.onError(error); },
+    onEvent: (event) => { if (!params.abortSignal?.aborted) void zulipApprovalReactions.observeTerminal(params.accountId, event).catch(params.onError); },
+    onConnectError: (error) => { unavailable(); if (!params.abortSignal?.aborted) params.onError(error); },
+    onClose: unavailable,
+    onReconnectPaused: () => { unavailable(); if (!params.abortSignal?.aborted) params.onReconnectPaused(); },
     onHelloOk: () => {
-      const restored = () => { settle(true); params.onRestored?.(); };
-      if (params.zulipClient) void zulipApprovalReactions.restore({ ...params, client: params.zulipClient, request: (method) => client.request(method, {}) })
-        .then(restored, error => { settle(false); params.onError(error); });
+      if (params.abortSignal?.aborted) return;
+      restoration?.abort();
+      restoration = new AbortController();
+      const signal = AbortSignal.any([restoration.signal, ...(params.abortSignal ? [params.abortSignal] : [])]);
+      const restored = () => { if (signal.aborted) return; settle(true); params.onRestored?.(); };
+      if (params.zulipClient) void zulipApprovalReactions.restore({ ...params, abortSignal: signal, client: params.zulipClient, request: (method) => client.request(method, {}) })
+        .then(result => { if (result === false) settle(false); else restored(); }, error => {
+          if (signal.aborted) return;
+          unavailable();
+          params.onError(error);
+          params.onReconnectPaused();
+        });
       else restored();
     },
   }).catch(error => { settle(false); throw error; });
-  const stop = () => { settle(false); client.stop(); params.abortSignal?.removeEventListener("abort", stop); };
+  let stopped = false;
+  const stop = () => { if (stopped) return; stopped = true; restoration?.abort(); settle(false); client.stop(); params.abortSignal?.removeEventListener("abort", stop); };
   params.abortSignal?.addEventListener("abort", stop, { once: true });
   try {
     if (params.abortSignal?.aborted) stop();
@@ -127,6 +221,7 @@ export function resolveZulipApprovalReactionControls(
 
 export class ZulipApprovalReactions {
   private readonly bindings = new Map<string, Binding>();
+  private readonly accountGenerations = new Map<string, number>();
   private readonly terminals = new Map<string, Terminal & { expiresAtMs: number }>();
   private readonly targets;
   constructor(private readonly maxEntries = 1000) {
@@ -159,6 +254,7 @@ export class ZulipApprovalReactions {
     return entries.map(([, binding]) => binding);
   }
   clearAccount(accountId: string): void {
+    this.accountGenerations.set(accountId, (this.accountGenerations.get(accountId) ?? 0) + 1);
     for (const key of this.terminals.keys()) if (JSON.parse(key)[0] === accountId) this.terminals.delete(key);
     for (const [key, binding] of this.bindings) if (binding.accountId === accountId) {
       this.bindings.delete(key); void this.targets.delete(key);
@@ -184,28 +280,59 @@ export class ZulipApprovalReactions {
     binding.seeding = Promise.allSettled(specs.map(({ spec }) => addZulipReaction(params.client, { messageId: params.messageId, ...spec })));
     await binding.seeding;
   }
-  async restore(params: { cfg: OpenClawConfig; accountId: string; client: ZulipClient; request: (method: string) => Promise<unknown> }): Promise<void> {
-    const records = (await durableBindings.records(params.accountId, params.client)).filter(({ record }) => record.kind === "approval");
-    if (!records.length) return;
+  async restore(params: { cfg: OpenClawConfig; accountId: string; client: ZulipClient; abortSignal?: AbortSignal; onWarning?: (message: string) => void; request: (method: string) => Promise<unknown> }): Promise<void | false> {
+    const generation = this.accountGenerations.get(params.accountId) ?? 0;
+    const isCurrent = () => !params.abortSignal?.aborted && (this.accountGenerations.get(params.accountId) ?? 0) === generation;
+    if (!isCurrent()) return false;
+    const stored = await durableBindings.records(params.accountId, params.client);
+    if (!isCurrent()) return false;
+    const unsupported = new Map<string, number>();
+    for (const { record } of stored) {
+      const persistedKind: unknown = record.approvalKind;
+      if (record.kind !== "approval" || persistedKind === "exec" || persistedKind === "plugin") continue;
+      const kind = typeof persistedKind === "string" ? persistedKind.replace(/[^a-z0-9-]/giu, "?").slice(0, 32) || "<invalid>" : "<missing>";
+      const label = unsupported.has(kind) || unsupported.size < 8 ? kind : "<other>";
+      unsupported.set(label, (unsupported.get(label) ?? 0) + 1);
+    }
+    if (unsupported.size) params.onWarning?.(`zulip: preserved unsupported approval records by kind: ${JSON.stringify(Object.fromEntries(unsupported))}`);
+    const records = stored.filter(({ record }) =>
+      record.kind === "approval" && (record.approvalKind === "exec" || record.approvalKind === "plugin"));
+    const existing = [...this.bindings.entries()].filter(([, binding]) => binding.accountId === params.accountId);
+    const existingKeys = new Set(existing.map(([key]) => key));
+    if (!records.length && !existing.length) return;
     const pending = new Map<string, Set<string>>();
-    for (const kind of new Set(records.map(({ record }) => record.approvalKind!))) {
+    for (const kind of new Set([...records.map(({ record }) => record.approvalKind!), ...existing.map(([, binding]) => binding.approvalKind)])) {
       const list = await params.request(`${kind}.approval.list`);
-      if (!Array.isArray(list)) throw new Error("Invalid public approval replay list");
+      if (!isCurrent()) return false;
+      if (!Array.isArray(list) || list.some(entry => !entry || typeof entry.id !== "string" || !entry.id.trim())) throw new Error("Invalid public approval replay list");
+      // The in-process Gateway owns approval state, so a well-formed [] is authoritative.
       pending.set(kind, new Set(list.map(entry => entry.id)));
     }
+    for (const [key, binding] of existing) {
+      if (!isCurrent()) return false;
+      if (this.bindings.get(key) !== binding) continue;
+      if (binding.expiresAtMs <= Date.now() || !pending.get(binding.approvalKind)?.has(binding.approvalId)) {
+        await this.finish(this.retire(binding.accountId, binding.approvalId), { outcome: binding.expiresAtMs <= Date.now() ? "expired" : "expired or already resolved" }, params.abortSignal, isCurrent);
+        if (!isCurrent()) return false;
+      }
+    }
     for (const { key, record } of records) {
+      if (!isCurrent()) return false;
       if (!record.id || !record.approvalKind || !record.decisions || !record.emojis) continue;
       const bindingKey = this.key(params.accountId, record.messageId);
-      if (this.bindings.has(bindingKey)) continue;
-      const claimed = await durableBindings.claim(key, record);
+      if (existingKeys.has(bindingKey) || this.bindings.has(bindingKey)) continue;
+      const claimed = await durableBindings.claim(key, record, undefined, isCurrent);
+      if (!isCurrent()) return false;
       if (!claimed) continue;
       const binding: Binding = { approvers: resolveZulipApprovers(params.cfg, params.accountId), approvalId: record.id, approvalKind: record.approvalKind, allowedDecisions: record.decisions as ApprovalDecision[], accountId: params.accountId, messageId: record.messageId, widgetMessageId: record.companionId, client: params.client, sourceText: "", expiresAtMs: record.expiresAt, emojis: new Map(record.emojis as [string, ApprovalDecision][]), resolving: false, durable: claimed };
       if (record.expiresAt <= Date.now() || !pending.get(record.approvalKind)?.has(record.id)) {
         // Pending lists deliberately do not expose resolved command content.
-        await this.finish([binding], { outcome: record.expiresAt <= Date.now() ? "expired" : "expired or already resolved" });
+        await this.finish([binding], { outcome: record.expiresAt <= Date.now() ? "expired" : "expired or already resolved" }, params.abortSignal, isCurrent);
+        if (!isCurrent()) return false;
         continue;
       }
       this.bindings.set(bindingKey, binding); await this.targets.register(bindingKey, binding);
+      if (!isCurrent()) return false;
     }
   }
   async react(params: { abortSignal?: AbortSignal; getConfig?: () => OpenClawConfig; cfg: OpenClawConfig; accountId: string; botUserId: string; event: ZulipEvent; client: ZulipClient }): Promise<void> {
@@ -278,21 +405,25 @@ export class ZulipApprovalReactions {
     if (![...this.bindings.values()].some((entry) => entry.accountId === accountId && entry.approvalId === payload.id && entry.approvalKind === kind)) return;
     await this.finish(this.retire(accountId, payload.id), terminal);
   }
-  private async finish(entries: Binding[], terminal: Terminal): Promise<void> {
+  private async finish(entries: Binding[], terminal: Terminal, abortSignal?: AbortSignal, isCurrent = () => !abortSignal?.aborted): Promise<void> {
+    if (!isCurrent()) return;
     const current = await Promise.all(entries.map(async entry => !entry.durable || await durableBindings.current(`approval:${this.key(entry.accountId, entry.messageId)}`, entry.durable)));
+    if (!isCurrent()) return;
     entries = entries.filter((_, index) => current[index]);
     // Zulip widgets are immutable. Edit the prompt, delete its companion zform,
     // and remove bot-seeded reactions independently even if an API call fails.
     await Promise.all(entries.map((entry) => entry.seeding));
+    if (!isCurrent()) return;
     const operations = entries.flatMap((entry) => [
       editZulipMessage(entry.client, { messageId: entry.messageId, content: renderTerminal(entry, terminal) }),
       ...(entry.widgetMessageId ? [deleteZulipMessage(entry.client, { messageId: entry.widgetMessageId })] : []),
       ...[...entry.emojis.keys()].map((emojiName) => removeZulipReaction(entry.client, { messageId: entry.messageId, emojiName })),
     ]);
     const results = await Promise.allSettled(operations);
+    if (!isCurrent()) return;
     const failure = results.find((result) => result.status === "rejected");
     if (failure?.status === "rejected") throw failure.reason;
-    await Promise.all(entries.map(entry => entry.durable ? durableBindings.remove(`approval:${this.key(entry.accountId, entry.messageId)}`, entry.durable) : Promise.resolve()));
+    await Promise.all(entries.map(entry => entry.durable ? durableBindings.remove(`approval:${this.key(entry.accountId, entry.messageId)}`, entry.durable, isCurrent) : Promise.resolve()));
   }
   private canSettle(params: { cfg: OpenClawConfig; accountId: string; senderId: string; binding: Binding; abortSignal?: AbortSignal }): boolean {
     const { binding, cfg, accountId } = params;
@@ -325,8 +456,8 @@ export class ZulipApprovalReactions {
         loadResolver: async () => {
           const resolve = await loadResolver();
           return async (request) => {
-            const cfg = params.getConfig?.() ?? params.cfg;
             if (binding.durable && !await durableBindings.current(`approval:${this.key(binding.accountId, binding.messageId)}`, binding.durable)) throw new Error("Stale Zulip approval generation");
+            const cfg = params.getConfig?.() ?? params.cfg;
             if (!this.canSettle({ ...params, cfg })) {
               throw new Error("Zulip approval authorization changed before settlement");
             }

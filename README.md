@@ -440,6 +440,44 @@ then an explicit `requireMention` in the same rule wins (including the existing
 `requireMention: false` escape from onchar gating). All authorization and topic
 filters still apply; DMs retain the account mode.
 
+#### Sticky topic engagement (opt-in)
+
+```json
+{
+  "chatmode": "oncall",
+  "engagement": {
+    "enabled": true,
+    "idleTtlMinutes": 30,
+    "scope": "topic"
+  }
+}
+```
+
+Place these settings under `channels.zulip` or a specific account. Engagement is
+off unless `enabled` is true. After an authorized sender mentions the bot (or
+uses the effective onchar prefix), subsequent authorized messages in that topic
+need no fresh mention or prefix. The idle TTL defaults to 30 minutes (range
+1–1440) and resets when each turn is submitted for dispatch, not on bot replies.
+Use `scope: "sender"` to follow only the addressed sender **within that topic**;
+the default `"topic"` permits other authorized participants too. Other streams,
+topics, accounts, and DMs are unaffected.
+
+Send an exact `/unlisten` in an engaged topic, optionally addressed by mention
+or prefix, to end that engagement without an agent turn. It ends the entire
+topic window in topic scope, or only your window in sender scope. This explicit
+command avoids accidentally stopping on conversational prose. Normal sender
+and command authorization still apply. Mentioning the bot again restarts it.
+There is no unsolicited expiry or stop notification.
+
+Engagement only relaxes mention/prefix gates: group policy, allowlists, stream
+activation, and topic filters are checked for every message. Unauthorized
+messages neither start nor extend it. Question/approval controls are still
+intercepted and do not extend the window. Reaction continuations retain their
+normal policy checks; they may use/refresh an existing window but cannot start
+one. Ordinary unaddressed `onmessage` traffic does not start a window either.
+State is in memory per monitor, resets on restart, prunes expired entries on
+access, and is capped at 1,000 windows with least-recently-refreshed eviction.
+
 ### Message action tiers
 
 The shared `message` tool is gated per account by `channels.zulip.actionTiers`:

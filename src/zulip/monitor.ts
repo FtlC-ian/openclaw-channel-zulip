@@ -5,6 +5,7 @@ import { fetchTopicHistory, resolveTopicHistoryConfig, shouldFetchTopicHistory }
 import { startDurableBindings, durableBindings, bindingScope, type DurableRecord } from "./durable-bindings.js";
 import { ZulipConnection } from "./connection.js";
 import { buildReactionContinuation, claimReactionTrigger, finishReactionTriggerAdmission } from "./reaction-triggers.js";
+import { ZulipTopicEngagement } from "./engagement.js";
 import { hasAtomicMutations, openCompatibleKeyedStore } from "./keyed-store.js";
 import { openZulipQueueCheckpoint } from "./queue-checkpoint.js";
 import { fingerprintZulipQueueRegistration } from "./client.js";
@@ -847,6 +848,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
     });
   };
 
+  const engagement = new ZulipTopicEngagement();
   const handleMessage = async (
     message: ZulipMessage,
     options: {
@@ -1088,6 +1090,15 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
       accountId: account.accountId, text: approvalCommandText, botUserId: String(botUserId), botEmail,
     });
     const earlyAction = needsPairing || isApprovalControl || isQuestionControl;
+    const engagementConfig = messageAccount.config.engagement;
+    const engagementKey = engagementConfig?.enabled === true && !isDM
+      ? JSON.stringify([messageAccount.accountId, streamConversation!.conversationId,
+        engagementConfig.scope === "sender" ? senderIdentity : null])
+      : undefined;
+    const engagedFollowUp = () => engagementKey !== undefined && engagement.has(engagementKey);
+    const endsEngagement = engagementKey !== undefined && !message.reactionTriggerKey &&
+      bodyText.trim().toLowerCase() === "/unlisten" &&
+      (wasMentioned || oncharTriggered || engagedFollowUp());
     const shouldRequireMention =
       kind !== "dm" &&
       core.channel.groups.resolveRequireMention({
@@ -1097,15 +1108,15 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
         groupId: channelId,
         requireMentionOverride: inboundStreamPolicy?.requireMention ?? messageAccount.requireMention,
       });
-    const mentionedForControl = (control: boolean) => wasMentioned || oncharTriggered ||
+    const mentionedForControl = (control: boolean) => wasMentioned || oncharTriggered || engagedFollowUp() ||
       (control && shouldRequireMention && commandAuthorized);
     const canDetectMention = true;
     const shouldApplyOncharGate =
       oncharEnabled && (kind === "dm" || inboundStreamPolicy?.requireMention !== false);
     const passesMessageGates = (control: boolean) =>
-      !(shouldApplyOncharGate && !oncharTriggered && !wasMentioned && !control) &&
+      !(shouldApplyOncharGate && !oncharTriggered && !wasMentioned && !engagedFollowUp() && !control) &&
       !(shouldRequireMention && !mentionedForControl(control)) && Boolean(bodyText);
-    if (!earlyAction && !passesMessageGates(isControlCommand)) return;
+    if (!earlyAction && !endsEngagement && !passesMessageGates(isControlCommand)) return;
 
     if (options.acceptInbound) {
       const admission = await options.acceptInbound();
@@ -1169,6 +1180,10 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
       return;
     }
 
+    if (endsEngagement) {
+      engagement.end(engagementKey!);
+      return;
+    }
     const ordinaryControlCommand = allowTextCommands && hasOrdinaryControlCommand;
     if (options.questionVote || !passesMessageGates(ordinaryControlCommand)) return;
     const effectiveWasMentioned = mentionedForControl(ordinaryControlCommand);
@@ -2051,6 +2066,9 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
       | undefined;
     try {
       options.releaseSlot?.();
+      if (engagementKey && ((!message.reactionTriggerKey && (wasMentioned || oncharTriggered)) || engagedFollowUp())) {
+        engagement.refresh(engagementKey, (engagementConfig?.idleTtlMinutes ?? 30) * 60_000);
+      }
       const turnResult = await subagentContext.run(() =>
         core.channel.inbound.dispatch({
           cfg,

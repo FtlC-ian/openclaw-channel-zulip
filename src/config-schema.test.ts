@@ -136,6 +136,19 @@ describe("Zulip lifecycle reaction config", () => {
     }
   });
 
+  it("validates engagement at account and channel scope and packages matching schemas", () => {
+    const engagement = { enabled: true, idleTtlMinutes: 30, scope: "sender" };
+    expect(zulipChannelConfigSchema.runtime.safeParse({ engagement, accounts: { work: { engagement } } }).success).toBe(true);
+    for (const invalid of [{ enabled: "on" }, { scope: "global" }, { idleTtlMinutes: 0 }, { idleTtlMinutes: 1441 }, { unknown: true }]) {
+      expect(zulipChannelConfigSchema.runtime.safeParse({ engagement: invalid }).success).toBe(false);
+      expect(zulipChannelConfigSchema.runtime.safeParse({ accounts: { work: { engagement: invalid } } }).success).toBe(false);
+    }
+    const runtime = (zulipChannelConfigSchema.schema as JsonSchema).properties?.engagement;
+    const manifest = loadPackagedChannelSchema();
+    expect(manifest.properties?.engagement).toEqual(runtime);
+    expect(manifest.$defs?.zulipAccount?.properties?.engagement).toEqual(runtime);
+  });
+
   it("accepts action tier values at top level and per account, and rejects unknown tiers or values", () => {
     const actionTiers = { messages: "on", moderation: "off", streamAdmin: "on" };
     expect(zulipChannelConfigSchema.runtime.safeParse({ actionTiers }).success).toBe(true);

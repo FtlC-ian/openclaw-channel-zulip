@@ -65,6 +65,11 @@ export type ZulipStreamRule = {
 };
 
 export type ZulipAccountConfig = {
+  engagement?: {
+    enabled?: boolean;
+    idleTtlMinutes?: number;
+    scope?: "topic" | "sender";
+  };
   eventQueue?: { idleTimeoutSeconds?: number };
   topicHistory?: ZulipTopicHistoryConfig;
   /** Optional display name for this account (used in CLI/UI lists). */

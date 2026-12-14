@@ -212,6 +212,11 @@ const requireOpenAllowFrom = (params: {
 
 const ZulipAccountSchemaBase = z
   .object({
+    engagement: z.object({
+      enabled: z.boolean().optional(),
+      idleTtlMinutes: z.number().min(1).max(1440).optional(),
+      scope: z.enum(["topic", "sender"]).optional(),
+    }).strict().optional(),
     name: z.string().optional(),
     eventQueue: z.object({ idleTimeoutSeconds: z.number().int().min(1).max(604800).optional() }).strict().optional(),
     capabilities: z.array(z.string()).optional(),

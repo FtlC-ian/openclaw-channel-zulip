@@ -677,7 +677,7 @@ export const zulipMessageActions: ChannelMessageActionAdapter = {
       }
 
       const result = await sendZulipPrivateMessage(client, {
-        to: [target.email],
+        to: target.email,
         content,
         widgetContent,
       });

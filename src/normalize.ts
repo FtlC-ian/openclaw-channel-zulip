@@ -29,6 +29,14 @@ export function normalizeZulipMessagingTarget(raw: string): string | undefined {
   }
   if (lower.startsWith("user:") || lower.startsWith("dm:")) {
     const rest = trimmed.slice(trimmed.indexOf(":") + 1).trim();
+    if (rest.startsWith("group:")) {
+      try {
+        const target = parseZulipTarget(trimmed);
+        return target.kind === "user" ? `user:${target.email}` : undefined;
+      } catch {
+        return undefined;
+      }
+    }
     return rest ? `user:${rest}` : undefined;
   }
   if (lower.startsWith("zulip:")) {

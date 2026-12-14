@@ -1,4 +1,5 @@
 import { validateZulipResourceId } from "./resource-id.js";
+import { parseZulipGroupRecipient } from "./direct-message.js";
 import { createHash } from "node:crypto";
 
 export type ZulipClient = {
@@ -92,7 +93,7 @@ export type ZulipMessage = {
   timestamp?: number | null;
   type?: "stream" | "private" | string | null;
   stream_id?: string | null;
-  display_recipient?: string | Array<{ id: number; email: string; full_name: string }> | null;
+  display_recipient?: string | Array<{ id: number; email: string; full_name: string; is_bot?: boolean }> | null;
   subject?: string | null;
   recipient_id?: string | null;
 };
@@ -633,7 +634,7 @@ export async function sendZulipPrivateMessage(
     maxRetries?: number;
   },
 ): Promise<{ id?: number }> {
-  const recipients = Array.isArray(params.to) ? params.to : [params.to];
+  const recipients = Array.isArray(params.to) ? params.to : parseZulipGroupRecipient(params.to) ?? [params.to];
   const body = new URLSearchParams({
     type: "private",
     to: JSON.stringify(recipients),

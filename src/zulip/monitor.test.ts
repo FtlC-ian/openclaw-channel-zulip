@@ -1022,10 +1022,18 @@ describe("reaction continuation ingress", () => {
     expect(ctx.ChatType).toBe("direct");
     expect(ctx.From).toContain("user8@zlp.pubnerd.app");
   });
-  it.each(["disabled", "allowlist", "outsider", "group"])("rejects %s DM reactions", async guard => {
+  it("routes a group DM reaction to its participant peer instead of the reactor's 1:1", async () => {
+    const target = { ...makePrivateMessage(81001), sender_id: 999 };
+    target.display_recipient.push({ id: 777, email: "third@test", full_name: "Third" });
+    setup(target as any);
+    state.pollResponses = [{ events: [reaction] }];
+    await runMonitorOnce();
+    expect(state.core.channel.routing.resolveAgentRoute).toHaveBeenCalledWith(expect.objectContaining({ peer: { kind: "direct", id: "group:123,777" } }));
+    expect(state.core.channel.inbound.dispatch).toHaveBeenCalledWith(expect.objectContaining({ ctxPayload: expect.objectContaining({ To: "user:group:123,777", SessionKey: expect.stringMatching(/:group:123,777$/) }) }));
+  });
+  it.each(["disabled", "allowlist", "outsider"])("rejects %s DM reactions", async guard => {
     const target = { ...makePrivateMessage(81001), sender_id: 999 };
     if (guard === "outsider") target.display_recipient[0].id = 777;
-    if (guard === "group") target.display_recipient.push({ id: 777, email: "third@test", full_name: "Third" });
     setup(target as any);
     if (guard === "disabled") state.account.config.dmPolicy = "disabled";
     if (guard === "allowlist") { state.account.config.dmPolicy = "allowlist"; state.account.config.allowFrom = ["other@test"]; }
@@ -3661,6 +3669,113 @@ describe("reaction continuation ingress", () => {
         onRecordError: expect.any(Function),
       },
     }));
+  });
+
+  it("isolates group DM peers by participant set, not sender, including durable receive", async () => {
+    enableDurableInboundJournal();
+    state.account.config.dmPolicy = "open";
+    state.autoAbort = false;
+    Object.assign(state.core.config.channels.zulip, { url: state.account.baseUrl, email: state.account.email, apiKey: "test-key" });
+    state.core.channel.reply.dispatchReplyWithBufferedBlockDispatcher.mockImplementation(async () => {
+      await typingCallbacksMock.mock.calls.at(-1)![0].start();
+      return {};
+    });
+    const group = (id: number, other: number, reverse = false) => {
+      const message = makePrivateMessage(id);
+      message.display_recipient.push({ id: other, email: `user${other}@test`, full_name: "Other" });
+      if (reverse) {
+        message.display_recipient.reverse();
+        message.sender_id = other;
+        message.sender_email = `user${other}@test`;
+      }
+      return message;
+    };
+    state.pollResponses = [{ events: [group(9917701, 777), group(9917702, 777, true), group(9917703, 778), makePrivateMessage(9917704)]
+      .map((message, index) => ({ id: index + 1, type: "message", message })) }];
+    const controller = new AbortController();
+    const running = runMonitorOnce(controller);
+    try {
+      await vi.waitFor(() => expect(state.core.channel.inbound.dispatch).toHaveBeenCalledTimes(4));
+    } finally {
+      controller.abort();
+      await running;
+    }
+    expect(state.core.channel.routing.resolveAgentRoute.mock.calls.map(([params]) => params.peer)).toEqual([
+      { kind: "direct", id: "group:123,777" }, { kind: "direct", id: "group:123,777" },
+      { kind: "direct", id: "group:123,778" }, { kind: "direct", id: "user8@zlp.pubnerd.app" },
+    ]);
+    const contexts = state.core.channel.inbound.dispatch.mock.calls.map(([params]) => params.ctxPayload);
+    expect(contexts.map(ctx => ctx.To)).toEqual(["user:group:123,777", "user:group:123,777", "user:group:123,778", "user:user8@zlp.pubnerd.app"]);
+    expect(contexts[0].SessionKey).toBe(contexts[1].SessionKey);
+    expect(new Set(contexts.map(ctx => ctx.SessionKey)).size).toBe(3);
+    const { sendZulipTyping } = await import("./client.js");
+    expect(sendZulipTyping).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ type: "direct", to: [123, 777] }), expect.anything());
+  });
+
+  it.each(["ids", "duplicates", "bot"])("canonicalizes group DM %s at the route peer boundary", async variant => {
+    const message = makePrivateMessage(9917740 + ["ids", "duplicates", "bot"].indexOf(variant));
+    message.display_recipient.push({ id: 777, email: "third@test", full_name: "Third" });
+    if (variant === "duplicates") message.display_recipient.push(message.display_recipient[0]);
+    if (variant === "bot") message.display_recipient.push({ id: 778, email: "other-bot@test", full_name: "Bot", is_bot: true } as any);
+    const inbound = variant === "ids" ? { ...message, display_recipient: "999,777,123,777" } : message;
+    state.pollResponses = [{ events: [{ id: 1, type: "message", message: inbound }] }];
+    await runMonitorOnce();
+    expect(state.core.channel.routing.resolveAgentRoute).toHaveBeenCalledWith(expect.objectContaining({ peer: { kind: "direct", id: "group:123,777" } }));
+    expect(fetchZulipMessagesMock).not.toHaveBeenCalled();
+  });
+
+  it("sends group DM placeholders and final replies to the whole group on the wire", async () => {
+    const real = await vi.importActual<typeof import("./send.js")>("./send.js");
+    state.sendMessageZulip.mockImplementation(real.sendMessageZulip as any);
+    state.account.config.thinkingPlaceholder = { enabled: true };
+    const sends: URLSearchParams[] = [];
+    state.client.fetchImpl.mockImplementation(async (_url, init) => {
+      sends.push(new URLSearchParams(String(init?.body)));
+      return Response.json({ result: "success", id: 99177 });
+    });
+    state.core.channel.reply.dispatchReplyWithBufferedBlockDispatcher.mockImplementation(async ({ dispatcherOptions }) => {
+      await dispatcherOptions.deliver({ text: "Final answer", channelData: { zulip: {} } });
+      return { counts: { final: 1 } };
+    });
+    const message = makePrivateMessage(9917710);
+    message.display_recipient.push({ id: 777, email: "third@test", full_name: "Third" });
+    state.pollResponses = [{ events: [{ id: 1, type: "message", message }] }];
+    await runMonitorOnce();
+    expect(state.sendMessageZulip).toHaveBeenCalled();
+    await expect(state.sendMessageZulip.mock.results[0].value).resolves.toBeDefined();
+    expect(sends.map(body => body.get("content"))).toEqual(["Thinking…", "Final answer"]);
+    expect(sends.map(body => JSON.parse(body.get("to")!))).toEqual([[123, 777], [123, 777]]);
+  });
+
+  it.each(["allowlist", "disabled", "pairing"])("authorizes group DM ingress per sender under %s", async dmPolicy => {
+    state.account.config.dmPolicy = dmPolicy;
+    state.upsertPairingRequest.mockResolvedValue({ code: "123456", created: true });
+    state.account.config.allowFrom = ["third@test"];
+    const message = makePrivateMessage(9917720 + ["allowlist", "disabled", "pairing"].indexOf(dmPolicy));
+    message.display_recipient.push({ id: 777, email: "third@test", full_name: "Third" });
+    state.pollResponses = [{ events: [{ id: 1, type: "message", message }] }];
+    await runMonitorOnce();
+    expect(state.core.channel.routing.resolveAgentRoute).not.toHaveBeenCalled();
+    expect(state.core.channel.inbound.dispatch).not.toHaveBeenCalled();
+    expect(state.sendMessageZulip.mock.calls.map(([to]) => to)).toEqual(dmPolicy === "pairing" ? ["user:user8@zlp.pubnerd.app"] : []);
+  });
+
+  it("replays a group DM with its participant peer and completes its durable receipt once", async () => {
+    enableDurableInboundJournal();
+    const api = await import("./durable-receive.js");
+    const message = makePrivateMessage(9917730);
+    message.display_recipient.push({ id: 777, email: "third@test", full_name: "Third" });
+    const journal = api.createZulipDurableInboundReceiveJournal("default", testDurableIdentity());
+    const id = api.createZulipDurableInboundMessageId({ accountId: "default", identity: testDurableIdentity(), messageId: String(message.id) });
+    await journal.accept(id, { message: api.serializeZulipDurableInboundMessage(message), receivedAt: Date.now() });
+    await runMonitorOnce();
+    expect(state.core.channel.routing.resolveAgentRoute).toHaveBeenCalledWith(expect.objectContaining({ peer: { kind: "direct", id: "group:123,777" } }));
+    expect(state.core.channel.inbound.dispatch).toHaveBeenCalledWith(expect.objectContaining({ ctxPayload: expect.objectContaining({ To: "user:group:123,777", SessionKey: expect.stringMatching(/:group:123,777$/) }) }));
+    expect(await journal.pending()).toEqual([]);
+    expect(await journal.accept(id, { message, receivedAt: Date.now() })).toMatchObject({ kind: "completed" });
+    state.pollResponses = [{ events: [{ id: 2, type: "message", message }] }];
+    await runMonitorOnce();
+    expect(state.core.channel.inbound.dispatch).toHaveBeenCalledTimes(1);
   });
 
   it("uses effective connection overrides to isolate private-message sessions", async () => {

@@ -3,6 +3,7 @@ import { resolveZulipAccount, type ResolvedZulipAccount } from "./zulip/accounts
 import { fetchZulipUsers, resolveZulipStreamId, type ZulipClient } from "./zulip/client.js";
 import { getZulipConnection, type ZulipConnection, type ZulipTypingTarget } from "./zulip/connection.js";
 import { resolveZulipDestination } from "./zulip/destination.js";
+import { parseZulipGroupRecipient } from "./zulip/direct-message.js";
 
 type Adapter = NonNullable<ChannelPlugin<ResolvedZulipAccount>["heartbeat"]>;
 type Params = Parameters<NonNullable<Adapter["sendTyping"]>>[0];
@@ -48,7 +49,7 @@ async function send(params: Params, signal?: AbortSignal, guard?: () => void) {
   } };
   const target = route.target ?? (destination.kind === "stream"
     ? { type: "stream" as const, streamId: await resolveZulipStreamId(client, destination.stream), topic: destination.topic }
-    : { type: "direct" as const, to: [Number((await fetchZulipUsers(client)).find(user => user.email?.toLowerCase() === destination.email.toLowerCase())?.id)] });
+    : { type: "direct" as const, to: parseZulipGroupRecipient(destination.email) ?? [Number((await fetchZulipUsers(client)).find(user => user.email?.toLowerCase() === destination.email.toLowerCase())?.id)] });
   signal?.throwIfAborted();
   guard?.();
   if (route.version !== version || !connection.current(params.cfg) || !connection.polling) return;

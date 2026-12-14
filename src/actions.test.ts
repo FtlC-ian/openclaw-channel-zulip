@@ -134,6 +134,13 @@ async function expectRejectedWithoutFetch(
 }
 
 describe("gated-off action tier defaults", () => {
+  it("sends a group DM action to all canonical recipient IDs", async () => {
+    const { fetchImpl } = await runAction("send", { to: "dm:group:9,8,9", message: "Group answer" });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    const body = new URLSearchParams(String(fetchImpl.mock.calls[0][1]?.body));
+    expect(body.get("type")).toBe("private");
+    expect(JSON.parse(body.get("to")!)).toEqual([8, 9]);
+  });
   const messagesOffCfg: OpenClawConfig = {
     channels: {
       zulip: {

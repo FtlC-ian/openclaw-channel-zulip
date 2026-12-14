@@ -106,7 +106,7 @@ export const zulipOutboundAdapter: ChannelOutboundAdapter = {
       return {
         ok: false,
         error: new Error(
-          "Delivering to Zulip requires --to <stream:NAME[:topic]|user:email|#stream[:topic]|@email>",
+          "Delivering to Zulip requires --to <stream:NAME[:topic]|user:email|user:group:ID,ID|#stream[:topic]|@email>",
         ),
       };
     }
@@ -381,7 +381,7 @@ export const zulipPlugin = {
     resolveOutboundSessionRoute: resolveZulipOutboundSessionRoute,
     targetResolver: {
       looksLikeId: looksLikeZulipTargetId,
-      hint: "<stream:NAME[:topic]|user:email|#stream[:topic]|@email>",
+      hint: "<stream:NAME[:topic]|user:email|user:group:ID,ID|#stream[:topic]|@email>",
     },
   },
   outbound: zulipOutboundAdapter,

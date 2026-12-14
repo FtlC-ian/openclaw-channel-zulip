@@ -4,6 +4,23 @@ import { createZulipClient } from "./client.js";
 import { durableBindings, bindingScope, type DurableRecord } from "./durable-bindings.js";
 const event = (revision: number | null, markdown = "Working") => ({ toolName: "progress_card", params: { markdown }, result: { details: { revision, steps: null } } });
 describe("progress card trust boundary", () => {
+  it("posts a group DM card to every participant on the wire", async () => {
+    vi.useFakeTimers();
+    const bodies: URLSearchParams[] = [];
+    const client = createZulipClient({ baseUrl: "https://zulip.test", email: "bot@test", apiKey: "key", fetchImpl: async (_url, init) => {
+      bodies.push(new URLSearchParams(String(init?.body)));
+      return Response.json({ result: "success", id: 42 });
+    } });
+    const cards = new ZulipProgressCards();
+    try {
+      cards.bind("group-session", { accountId: "default", client, enabled: () => true, conversation: { kind: "dm", recipient: "group:8,9" } });
+      cards.accept(event(1), "group-session");
+      await vi.advanceTimersByTimeAsync(300);
+      expect(bodies).toHaveLength(1);
+      expect(bodies[0].get("type")).toBe("private");
+      expect(JSON.parse(bodies[0].get("to")!)).toEqual([8, 9]);
+    } finally { cards.stop(); vi.useRealTimers(); }
+  });
   it("renders account-specific active emoji, preserves other markers and dedupes unchanged text", async () => {
     vi.useFakeTimers();
     const calls: { method?: string; content: string; topic: string | null }[] = [];

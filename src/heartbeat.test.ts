@@ -31,6 +31,16 @@ afterEach(async () => {
 });
 
 describe("Zulip heartbeat transport", () => {
+  it("sends group DM typing to the entire canonical recipient set", async () => {
+    const subject = setup();
+    await heartbeat.sendTyping!(params("user:group:9,8,9"));
+    await heartbeat.clearTyping!(params("dm:group:8,9"));
+    expect(subject.typing()).toEqual([
+      { op: "start", type: "direct", to: "[8,9]" },
+      { op: "stop", type: "direct", to: "[8,9]" },
+    ]);
+    expect(subject.wire).toHaveLength(2);
+  });
   it("readiness follows registration, poll health, identity, removal, abort and replacement generations", async () => {
     expect((await heartbeat.checkReady!({ cfg })).ok).toBe(false);
     const first = setup();

@@ -7,7 +7,19 @@ export type ZulipClient = {
   fetchImpl: typeof fetch;
   request: <T>(path: string, init?: RequestInit) => Promise<T>;
   log?: ZulipRequestLogger;
+  realmMessageContentEditLimitSeconds?: number | null;
 };
+
+export function shouldHandoffZulipMessage(client: ZulipClient, createdAt: number | undefined): boolean {
+  const limit = client.realmMessageContentEditLimitSeconds;
+  if (limit === null || createdAt === undefined) return false;
+  return Date.now() - createdAt >= Math.max(0, (limit ?? 600) - 60) * 1000;
+}
+
+export function zulipEditLimit(value: unknown): number | null | undefined {
+  if (value === null || value === 0) return null; // Zulip before 6.0 represented unlimited as 0.
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+}
 
 const zulipErrorClassification = Symbol("zulipErrorClassification");
 type ZulipErrorClassification = "bad-queue" | "other-coded" | "uncoded";
@@ -451,6 +463,7 @@ export function zulipQueueRegistrationBody(params: ZulipQueueRegistration): URLS
   const body = new URLSearchParams();
   const eventTypes = [...(params.eventTypes ?? ["message"])].sort();
   body.set("event_types", JSON.stringify(eventTypes));
+  body.set("fetch_event_types", JSON.stringify([...new Set([...eventTypes, "realm"])].sort()));
   // Zulip requires notification_settings_null when capabilities are provided;
   // false preserves its default notification format while enabling empty topics.
   body.set("client_capabilities", JSON.stringify({ notification_settings_null: false, empty_topic_name: true }));
@@ -463,7 +476,10 @@ export function zulipQueueRegistrationBody(params: ZulipQueueRegistration): URLS
 }
 
 export function fingerprintZulipQueueRegistration(params: ZulipQueueRegistration): string {
-  return createHash("sha256").update(zulipQueueRegistrationBody(params).toString()).digest("hex");
+  const body = zulipQueueRegistrationBody(params);
+  // Initial-state fields do not change which events an existing queue receives.
+  body.delete("fetch_event_types");
+  return createHash("sha256").update(body.toString()).digest("hex");
 }
 
 export async function registerZulipQueue(client: ZulipClient, params: ZulipQueueRegistration
@@ -471,12 +487,13 @@ export async function registerZulipQueue(client: ZulipClient, params: ZulipQueue
   const body = zulipQueueRegistrationBody(params);
 
   const payload = await client.request<
-    ZulipApiResponse & { queue_id?: string; last_event_id?: number; idle_queue_timeout_secs?: number }
+    ZulipApiResponse & { queue_id?: string; last_event_id?: number; idle_queue_timeout_secs?: number; realm_message_content_edit_limit_seconds?: unknown }
   >("/register", { method: "POST", body: body.toString() });
   assertSuccess(payload, "Zulip /register failed");
   if (!payload.queue_id) {
     throw new Error("Zulip /register missing queue_id");
   }
+  client.realmMessageContentEditLimitSeconds = zulipEditLimit(payload.realm_message_content_edit_limit_seconds);
   return {
     queueId: payload.queue_id,
     lastEventId: payload.last_event_id ?? -1,

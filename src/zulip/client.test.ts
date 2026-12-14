@@ -87,6 +87,13 @@ describe("resource ID validation", () => {
 });
 
 describe("registerZulipQueue", () => {
+  it.each([[120, 120], [null, null], [0, null], [undefined, undefined]])("captures realm edit limit %s", async (limit, expected) => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(jsonResponse({ result: "success", queue_id: "q", realm_message_content_edit_limit_seconds: limit }));
+    const client = createZulipClient({ baseUrl: "https://zulip.example.test", email: "bot@example.test", apiKey: "test", fetchImpl });
+    await registerZulipQueue(client, { eventTypes: ["message"] });
+    expect(client.realmMessageContentEditLimitSeconds).toBe(expected);
+    expect(JSON.parse(new URLSearchParams(String(fetchImpl.mock.calls[0][1]?.body)).get("fetch_event_types")!)).toContain("realm");
+  });
   it("fingerprints actual registration parameters, canonicalizing event types but not local stream policy", () => {
     const fingerprint = fingerprintZulipQueueRegistration({ eventTypes: ["message", "reaction"], streams: ["a"] });
     expect(fingerprintZulipQueueRegistration({ eventTypes: ["reaction", "message"], streams: ["b"] })).toBe(fingerprint);

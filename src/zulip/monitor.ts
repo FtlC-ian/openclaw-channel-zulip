@@ -46,6 +46,7 @@ import {
   fetchZulipSubscriptions,
   normalizeZulipBaseUrl,
   registerZulipQueue,
+  zulipEditLimit,
   getZulipEventsWithRetry,
   deleteZulipQueue,
   addZulipReaction,
@@ -1286,7 +1287,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
         });
 
     // Bind only keys constructed by the v2 account-scoped routing helpers.
-    zulipProgressCards.bind(sessionKey, { accountId: account.accountId, client, conversation: questionConversation, enabled: () => resolveZulipAccount({ cfg: opts.getConfig?.() ?? cfg, accountId: account.accountId }).config.progressCard?.enabled === true, activeEmoji: () => resolveZulipAccount({ cfg: opts.getConfig?.() ?? cfg, accountId: account.accountId }).config.progressCard?.activeEmoji });
+    zulipProgressCards.bind(sessionKey, { accountId: account.accountId, client, logDebug: logVerboseMessage, conversation: questionConversation, enabled: () => resolveZulipAccount({ cfg: opts.getConfig?.() ?? cfg, accountId: account.accountId }).config.progressCard?.enabled === true, activeEmoji: () => resolveZulipAccount({ cfg: opts.getConfig?.() ?? cfg, accountId: account.accountId }).config.progressCard?.activeEmoji });
     const timestamp = message.timestamp ? message.timestamp * 1000 : undefined;
     const hasOpenQuestion = zulipQuestionZformStore.hasOpenQuestion({
       accountId: messageAccount.accountId, conversation: questionConversation,
@@ -2331,6 +2332,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
   if (continuityMode === "non-resumable" && checkpointStore) await checkpointStore.disable();
   const matchingCheckpoint = savedCheckpoint && savedCheckpoint.realmOrigin === checkpointIdentity.realmOrigin &&
     savedCheckpoint.botUserId === checkpointIdentity.botUserId && savedCheckpoint.registrationFingerprint === checkpointIdentity.registrationFingerprint;
+  if (matchingCheckpoint) client.realmMessageContentEditLimitSeconds = zulipEditLimit(savedCheckpoint!.realmMessageContentEditLimitSeconds);
   const queue = matchingCheckpoint ? savedCheckpoint! : await registerZulipQueue(client, registration);
   opts.statusSink?.({ connected: true, lastConnectedAt: Date.now() });
   let queueId = queue.queueId;
@@ -2347,7 +2349,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
       savedCheckpoint.registrationFingerprint === checkpointIdentity.registrationFingerprint) return true;
     while (!opts.abortSignal?.aborted) {
       try {
-        const value = { ...checkpointIdentity, queueId, lastEventId };
+        const value = { ...checkpointIdentity, queueId, lastEventId, ...(client.realmMessageContentEditLimitSeconds === undefined ? {} : { realmMessageContentEditLimitSeconds: client.realmMessageContentEditLimitSeconds }) };
         await checkpointStore!.save(value, savedCheckpoint?.queueId);
         savedCheckpoint = value;
         unsavedPrefixEvents = 0;
@@ -2860,7 +2862,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
     const reconcile = async (operation: () => Promise<void>) => {
       try { await operation(); } catch (error) { runtime.error?.(`zulip: durable binding reconciliation failed (retained for retry): ${String(error)}`); }
     };
-    await reconcile(() => zulipProgressCards.restore({ accountId: account.accountId, client, enabled: () => !opts.abortSignal?.aborted && resolveZulipAccount({ cfg: opts.getConfig?.() ?? cfg, accountId: account.accountId }).config.progressCard?.enabled === true, activeEmoji: () => resolveZulipAccount({ cfg: opts.getConfig?.() ?? cfg, accountId: account.accountId }).config.progressCard?.activeEmoji }));
+    await reconcile(() => zulipProgressCards.restore({ accountId: account.accountId, client, logDebug: logVerboseMessage, enabled: () => !opts.abortSignal?.aborted && resolveZulipAccount({ cfg: opts.getConfig?.() ?? cfg, accountId: account.accountId }).config.progressCard?.enabled === true, activeEmoji: () => resolveZulipAccount({ cfg: opts.getConfig?.() ?? cfg, accountId: account.accountId }).config.progressCard?.activeEmoji }));
     await reconcile(async () => {
     for (const { key, record } of await durableBindings.records(account.accountId, client)) {
       if (record.kind !== "draft") continue;

@@ -684,7 +684,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
     );
   }
 
-  const client = createZulipClient({ baseUrl, email, apiKey, cfg });
+  const client = createZulipClient({ baseUrl, email, apiKey, cfg, getConfig: () => opts.getConfig?.() ?? cfg });
   const botUser = await fetchZulipMe(client);
   const botUserId = botUser.id;
   const durableInboundIdentity = { realmUrl: baseUrl, botUserId };

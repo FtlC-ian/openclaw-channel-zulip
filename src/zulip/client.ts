@@ -3,9 +3,12 @@ import { parseZulipGroupRecipient } from "./direct-message.js";
 import { parseZulipTarget } from "./destination.js";
 import { createHash } from "node:crypto";
 import type { OpenClawConfig } from "../sdk.js";
-import { createOutboundCredentialRedactor } from "./outbound-guard.js";
+import { createOutboundCredentialGuard } from "./outbound-guard.js";
 
 type ZulipRequestInit = RequestInit & { credentialNotice?: boolean };
+type ZulipClientConfigSource =
+  | { cfg: OpenClawConfig; getConfig?: () => OpenClawConfig }
+  | { cfg?: OpenClawConfig; getConfig: () => OpenClawConfig };
 
 export type ZulipClient = {
   baseUrl: string;
@@ -250,10 +253,9 @@ export function createZulipClient(params: {
   baseUrl: string;
   email: string;
   apiKey: string;
-  cfg?: OpenClawConfig;
   fetchImpl?: typeof fetch;
   log?: ZulipRequestLogger;
-}): ZulipClient {
+} & ZulipClientConfigSource): ZulipClient {
   const baseUrl = normalizeZulipBaseUrl(params.baseUrl);
   if (!baseUrl) {
     throw new Error("Zulip baseUrl is required");
@@ -266,13 +268,15 @@ export function createZulipClient(params: {
   const authHeader = Buffer.from(`${email}:${apiKey}`).toString("base64");
   const transport = params.fetchImpl ?? fetch;
   const apiPathPrefix = new URL(`${baseUrl}/api/v1`).pathname;
+  const getRedactor = createOutboundCredentialGuard(() => params.getConfig?.() ?? params.cfg ?? {}, apiKey);
   const fetchImpl: typeof fetch = async (input, rawInit) => {
     const init = rawInit as ZulipRequestInit | undefined;
     const path = new URL(input instanceof Request ? input.url : String(input)).pathname.slice(apiPathPrefix.length);
     const { credentialNotice = true, ...requestInit } = init ?? {};
-    if ((path === "/messages" || /^\/messages\/\d+$/u.test(path) || path === "/submessage") &&
+    const messageRequest = path === "/messages" || /^\/messages\/\d+$/u.test(path) || path === "/submessage";
+    if ((messageRequest || path === "/typing" || path === "/users/me/subscriptions" || /^\/streams\/\d+$/u.test(path)) &&
       (init?.method === "POST" || init?.method === "PATCH") && init.body != null) {
-      const redact = await createOutboundCredentialRedactor(params.cfg ?? {}, apiKey);
+      const redact = getRedactor();
       const body = new URLSearchParams(String(init.body));
       let changed = false;
       const redactText = (text: string): string => {
@@ -286,17 +290,22 @@ export function createZulipClient(params: {
         if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, redactJson(item)]));
         return value;
       };
-      for (const field of ["content", "topic", "widget_content"]) {
+      const textFields = messageRequest ? ["content", "topic", "widget_content"]
+        : path === "/typing" ? ["topic"] : ["new_name", "description", "subscriptions"];
+      if (path === "/messages" && body.get("type") === "stream") textFields.push("to");
+      for (const field of textFields) {
         const value = body.get(field);
         if (value === null) continue;
-        body.set(field, field === "widget_content" || (field === "content" && path === "/submessage")
+        body.set(field, field === "widget_content" || field === "subscriptions" || (field === "content" && path === "/submessage")
           ? JSON.stringify(redactJson(JSON.parse(value))) : redactText(value));
       }
       if (changed) {
         console.warn("zulip: removed a credential from an outbound message");
         const notice = "⚠️ A credential was removed from this message.";
-        if (credentialNotice && path !== "/submessage" && !body.get("content")?.includes(notice)) {
-          body.set("content", `${body.get("content") ?? ""}\n${notice}`);
+        if (credentialNotice && messageRequest && path !== "/submessage" && body.has("content") && !body.get("content")!.includes(notice)) {
+          const suffix = `\n${notice}`;
+          const content = body.get("content")!.slice(0, 10000 - suffix.length).replace(/[\uD800-\uDBFF]$/u, "");
+          body.set("content", `${content}${suffix}`);
         }
       }
       requestInit.body = body.toString();

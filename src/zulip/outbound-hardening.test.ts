@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createZulipClient, editZulipMessage, registerZulipQueue, sendZulipPrivateMessage, sendZulipStreamMessage, setZulipEditLimit, zulipQueueRegistrationBody } from "./client.js";
+import { createZulipClient, createZulipStream, editZulipMessage, registerZulipQueue, sendZulipPrivateMessage, sendZulipStreamMessage, sendZulipTyping, setZulipEditLimit, updateZulipStream, zulipQueueRegistrationBody } from "./client.js";
 import { ZulipProgressCards } from "./progress-card.js";
 import { sendMessageZulip, sendPollZulip } from "./send.js";
 import { setZulipRuntime } from "../runtime.js";
 import { ZulipQuestionZformStore } from "./question-zform.js";
 import { zulipMessageActions } from "../actions.js";
+import { createOutboundCredentialRedactor } from "./outbound-guard.js";
+import * as accounts from "./accounts.js";
 
 afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); vi.restoreAllMocks(); vi.useRealTimers(); });
 const key = "sender-key-123456";
@@ -17,15 +19,190 @@ const cfg = { channels: { zulip: { url: "https://zulip.test", email: "bot@test",
 const wildcards = ["all", "everyone", "stream", "channel", "topic"].flatMap(name => [`@**${name}**`, `@_**${name}**`]).join(" ");
 const neutral = wildcards.replace(/@/g, "@\u200b");
 
-function transport(config = cfg) {
+function transport(config = cfg, getConfig?: () => typeof cfg) {
   const calls: { path: string; body: URLSearchParams }[] = [];
   const fetchImpl = vi.fn<typeof fetch>(async (url, init) => {
     calls.push({ path: new URL(String(url)).pathname, body: new URLSearchParams(String(init?.body)) });
     return Response.json({ result: "success", id: calls.length + 41, queue_id: "queue-hardening" });
   });
-  const client = createZulipClient({ baseUrl: "https://zulip.test", email: "bot@test", apiKey: key, cfg: config, fetchImpl } as any);
+  const client = createZulipClient({ baseUrl: "https://zulip.test", email: "bot@test", apiKey: key, cfg: config, getConfig, fetchImpl } as any);
   return { client, calls, fetchImpl };
 }
+
+describe("hardening review regressions", () => {
+  it.each([false, true])("review R1 isolates an unresolved secondary account (disabled=%s)", async disabled => {
+    vi.stubEnv("ZULIP_H1_MISSING_REF", undefined);
+    const config = structuredClone(cfg);
+    config.channels.zulip.accounts[`review-broken-${disabled}`] = {
+      enabled: !disabled, apiKey: { source: "env", provider: "default", id: "ZULIP_H1_MISSING_REF" },
+    };
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { client, calls } = transport(config);
+    for (let i = 0; i < 2; i++) await sendZulipStreamMessage(client, { stream: "4", topic: "safe", content: key });
+    const fresh = transport(config);
+    await sendZulipPrivateMessage(fresh.client, { to: "8", content: key });
+    expect(calls).toHaveLength(2);
+    for (const call of [...calls, ...fresh.calls]) expect(call.body.get("content")).toBe("[redacted]\n⚠️ A credential was removed from this message.");
+    expect(warn).toHaveBeenCalledTimes(4);
+    const warningText = JSON.stringify(warn.mock.calls);
+    expect(warningText).toContain(`review-broken-${disabled}`);
+    expect(warningText).not.toContain(key);
+    expect(warningText).not.toContain("ZULIP_H1_MISSING_REF");
+  });
+
+  it("review R2 refreshes rotated and newly added credentials in a long-lived client", async () => {
+    let live = structuredClone(cfg);
+    const getConfig = vi.fn(() => live);
+    const { client, calls } = transport(cfg, getConfig);
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    await editZulipMessage(client, { messageId: "42", content: key });
+    const rotated = "rotated-api-key-123456";
+    const added = "added-account-key-123456";
+    const newToken = "rotated-gateway-token-123456";
+    const newPassword = "rotated-gateway-password-123456";
+    live = structuredClone(cfg);
+    live.channels.zulip.apiKey = rotated;
+    live.channels.zulip.accounts.added = { apiKey: added };
+    live.gateway.auth = { token: newToken, password: newPassword };
+    await editZulipMessage(client, { messageId: "42", content: [key, rotated, added, newToken, newPassword].join(" ") });
+    expect(calls[1].body.get("content")).toBe(`${Array(5).fill("[redacted]").join(" ")}\n⚠️ A credential was removed from this message.`);
+    expect(getConfig).toHaveBeenCalled();
+  });
+
+  it("review R2 reuses the compiled redactor only while the resolved secret set is unchanged", async () => {
+    const cache = {};
+    const first = await createOutboundCredentialRedactor(cfg, key, cache);
+    const sameSecrets = structuredClone(cfg);
+    sameSecrets.channels.zulip.accounts = Object.fromEntries(Object.entries(sameSecrets.channels.zulip.accounts).reverse());
+    sameSecrets.gateway.port = 18790;
+    expect(await createOutboundCredentialRedactor(sameSecrets, key, cache)).toBe(first);
+    vi.stubEnv("ZULIP_H1_CACHE_REF", "cache-ref-before-123456");
+    sameSecrets.channels.zulip.accounts.reference = { apiKey: { source: "env", provider: "default", id: "ZULIP_H1_CACHE_REF" } };
+    const beforeRotation = await createOutboundCredentialRedactor(sameSecrets, key, cache);
+    expect(beforeRotation).not.toBe(first);
+    vi.stubEnv("ZULIP_H1_CACHE_REF", "cache-ref-after-123456");
+    const afterRotation = await createOutboundCredentialRedactor(sameSecrets, key, cache);
+    expect(afterRotation).not.toBe(beforeRotation);
+    expect(afterRotation("cache-ref-after-123456")).toBe("[redacted]");
+    expect(await createOutboundCredentialRedactor(sameSecrets, key, cache)).toBe(afterRotation);
+  });
+
+  it("review R5 never adds content to a topic-only PATCH", async () => {
+    const { client, calls } = transport();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    await client.request("/messages/42", { method: "PATCH", body: new URLSearchParams({ topic: other }).toString() });
+    expect(calls[0].body.get("topic")).toBe("[redacted]");
+    expect(calls[0].body.has("content")).toBe(false);
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["stream", "dm", "edit"])("review R5 keeps the notice within the 10000-character %s payload limit", async kind => {
+    const { client, calls } = transport(); vi.spyOn(console, "warn").mockImplementation(() => {});
+    const content = key + "x".repeat(10000 - key.length);
+    if (kind === "stream") await sendZulipStreamMessage(client, { stream: "4", topic: "safe", content });
+    if (kind === "dm") await sendZulipPrivateMessage(client, { to: "8", content });
+    if (kind === "edit") await editZulipMessage(client, { messageId: "42", content });
+    const sent = calls[0].body.get("content")!;
+    expect(sent.length).toBeLessThanOrEqual(10000);
+    expect(sent).toMatch(/^\[redacted\]x+/);
+    expect(sent.endsWith("\n⚠️ A credential was removed from this message.")).toBe(true);
+    expect(sent.split("⚠️ A credential was removed from this message.")).toHaveLength(2);
+  });
+
+  it.each([7, 8, 15, 16])("review R4 guards gateway passwords only from sixteen characters (length=%s)", async length => {
+    const config = structuredClone(cfg);
+    const operatorPassword = "p".repeat(length);
+    config.gateway.auth = { token: "tok12345", password: operatorPassword };
+    config.channels.zulip.accounts.floor = { apiKey: "api12345" };
+    const { client, calls } = transport(config); vi.spyOn(console, "warn").mockImplementation(() => {});
+    await sendZulipStreamMessage(client, { stream: "4", topic: operatorPassword, content: `${operatorPassword} tok12345 api12345` });
+    const expected = length >= 16 ? "[redacted]" : operatorPassword;
+    expect(calls[0].body.get("topic")).toBe(expected);
+    expect(calls[0].body.get("content")).toBe(`${expected} [redacted] [redacted]\n⚠️ A credential was removed from this message.`);
+  });
+
+  it("review R6 does not claim to resolve SecretRef-typed gateway auth values", async () => {
+    const config = structuredClone(cfg);
+    const unresolved = "gateway-reference-value-123456";
+    vi.stubEnv("ZULIP_H1_GATEWAY_REF", unresolved);
+    config.gateway.auth = { token: { source: "env", provider: "default", id: "ZULIP_H1_GATEWAY_REF" },
+      password: { source: "env", provider: "default", id: "ZULIP_H1_GATEWAY_REF" } };
+    const { client, calls } = transport(config); vi.spyOn(console, "warn").mockImplementation(() => {});
+    await sendZulipPrivateMessage(client, { to: "8", content: `${key} ${unresolved}` });
+    expect(calls[0].body.get("content")).toBe(`[redacted] ${unresolved}\n⚠️ A credential was removed from this message.`);
+  });
+
+  it.each(["typing", "stream-send", "stream-create", "stream-edit"])("review R7 redacts topic or stream-name text in %s requests", async kind => {
+    const { client, calls } = transport();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    if (kind === "typing") await sendZulipTyping(client, { op: "start", type: "stream", streamId: "4", topic: other });
+    if (kind === "stream-send") await sendZulipStreamMessage(client, { stream: other, topic: "safe", content: "Hello" });
+    if (kind === "stream-create") await createZulipStream(client, { name: other, description: token });
+    if (kind === "stream-edit") await updateZulipStream(client, { streamId: "4", newName: other, description: token });
+    const payload = [...calls[0].body.values()].join(" ");
+    expect(payload).not.toContain(other);
+    expect(payload).not.toContain(token);
+    expect(payload).toContain("[redacted]");
+    if (kind !== "stream-send") expect(calls[0].body.has("content")).toBe(false);
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+
+  it("review R8 never waits past the request deadline for a hanging secondary SecretRef", async () => {
+    vi.useFakeTimers();
+    const original = accounts.resolveZulipRuntimeAccount;
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    const resolveAccount = vi.spyOn(accounts, "resolveZulipRuntimeAccount").mockImplementation(async params => {
+      if (params.accountId === "review-hung") await blocked;
+      return original(params);
+    });
+    const config = structuredClone(cfg);
+    config.channels.zulip.accounts["review-hung"] = { apiKey: { source: "env", provider: "default", id: "ZULIP_H1_HUNG" } };
+    const { client, calls } = transport(config);
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    let settled = false;
+    const pending = sendZulipStreamMessage(client, { stream: "4", topic: other, content: key }).then(() => { settled = true; }, error => {
+      expect(error).toMatchObject({ name: "TimeoutError" }); settled = true;
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(30000);
+      expect(resolveAccount).toHaveBeenCalledWith(expect.objectContaining({ accountId: "review-hung" }));
+      expect(settled).toBe(true);
+      expect(calls).toHaveLength(1);
+      expect(calls[0].body.get("content")).toBe("[redacted]\n⚠️ A credential was removed from this message.");
+      expect(calls[0].body.get("topic")).toBe("[redacted]");
+    } finally { release(); await pending; }
+  });
+
+  it("review R8 keeps the last resolved set and new plain keys while a refresh is pending", async () => {
+    const previous = "previous-ref-key-123456";
+    const newPlain = "new-plain-key-123456";
+    vi.stubEnv("ZULIP_H1_PREVIOUS_REF", previous);
+    let live = structuredClone(cfg);
+    live.channels.zulip.accounts.reference = { apiKey: { source: "env", provider: "default", id: "ZULIP_H1_PREVIOUS_REF" } };
+    const original = accounts.resolveZulipRuntimeAccount;
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    vi.spyOn(accounts, "resolveZulipRuntimeAccount").mockImplementation(async params => {
+      if (params.accountId === "review-pending") await blocked;
+      return original(params);
+    });
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { client, calls } = transport(cfg, () => live);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    live = structuredClone(cfg);
+    live.channels.zulip.accounts["review-pending"] = { apiKey: newPlain };
+    vi.useFakeTimers();
+    let settled = false;
+    const pending = editZulipMessage(client, { messageId: "42", content: `${key} ${previous} ${newPlain}` }).then(() => { settled = true; });
+    try {
+      await vi.advanceTimersByTimeAsync(30000);
+      expect(settled).toBe(true);
+      expect(calls).toHaveLength(1);
+      expect(calls[0].body.get("content")).toBe("[redacted] [redacted] [redacted]\n⚠️ A credential was removed from this message.");
+    } finally { release(); await pending; }
+  });
+});
 
 describe("outbound hardening at transport boundaries", () => {
   it("does not alter queue registration event types, fetch event types or other register params", async () => {
@@ -100,6 +277,7 @@ describe("outbound hardening at transport boundaries", () => {
     const config = structuredClone(cfg);
     config.channels.zulip.accounts.second.apiKey = { source: "env", provider: "default", id: "ZULIP_HARDENING_REF" };
     const { client, calls } = transport(config); vi.spyOn(console, "warn").mockImplementation(() => {});
+    await new Promise<void>(resolve => setImmediate(resolve));
     const notice = "⚠️ A credential was removed from this message.";
     await editZulipMessage(client, { messageId: "42", content: `${secret} ${secret} refXkey123456\n${notice}` });
     expect(calls[0].body.get("content")).toBe(`[redacted] [redacted] refXkey123456\n${notice}`);

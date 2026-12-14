@@ -37,7 +37,7 @@ async function context(params: Scope) {
   if (!account.enabled || !account.baseUrl || !account.email || !account.apiKey) {
     throw new Error(`Zulip account ${accountId} is disabled or not configured`);
   }
-  const client = createZulipClient({ baseUrl: account.baseUrl, email: account.email, apiKey: account.apiKey });
+  const client = createZulipClient({ baseUrl: account.baseUrl, email: account.email, apiKey: account.apiKey, cfg: params.cfg });
   const identity = createHash("sha256").update(JSON.stringify([accountId, account.baseUrl, account.email, account.apiKey])).digest("hex");
   return { account, client, identity };
 }

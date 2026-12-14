@@ -7,16 +7,31 @@ Setting `actionTiers.messages: "off"` blocks shared/core outbound text, media, p
 Outgoing message text, edits, upload captions, widget/poll text and topic names
 replace exact occurrences of resolved Zulip API keys from every configured
 account (including the environment-sourced default-account key), plus configured
-gateway auth token/password strings, with `[redacted]`. Secrets shorter than
-eight characters are ignored. Each redacted request logs one warning without
-the credential. Ordinary messages, edits and captions also append this notice
-once, including when only the topic was redacted:
+gateway auth token/password strings, with `[redacted]`. Zulip keys and gateway
+tokens must be at least eight characters; operator-chosen gateway passwords must
+be at least sixteen. Shorter values are not guarded. Do not rely on this guard
+for dictionary secrets; use long random credentials. SecretRef-typed gateway
+token/password values are not resolved or covered.
+
+Clients seed the guard with immediately available credentials at construction.
+The monitor checks current config on each content/topic-bearing request and
+refreshes SecretRefs in the background when config changes. Sends never wait
+for a pending refresh: they use the last resolved set, current plain credentials
+and the sending key. Newly referenced secrets are covered once resolution finishes.
+The compiled matcher is reused while its resolved secret set is unchanged.
+Accounts whose credentials cannot be resolved are skipped, with one warning per
+account per process; the sending client's own key remains guarded. Each redacted
+request logs one warning without the credential. Ordinary messages, edits and
+captions also append this notice once, including when only their topic was redacted:
 
 > ⚠️ A credential was removed from this message.
 
 Progress cards and polls use redaction and the log warning without the appended
-notice. This is an exact-match guard, not a generic secret scanner; uploaded file
-contents are not inspected. No host text-redaction API is required.
+notice. Typing topics and outbound stream names are also redacted without adding
+message content. A topic-only edit never adds or overwrites message content. If needed,
+message text is truncated to leave room for the notice within Zulip's
+10,000-character limit. This is an exact-match guard, not a generic secret scanner;
+uploaded file contents are not inspected. No host text-redaction API is required.
 
 Stream control commands use only the group authorizer: `groupAllowFrom`, falling
 back to configured `allowFrom` identities. DM pairing approvals and an open-DM

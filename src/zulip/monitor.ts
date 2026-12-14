@@ -2285,6 +2285,9 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
     }
   })();
   const pendingReceiveCheckpoints = new Set<Promise<void>>();
+  if (listZulipAccountIds(cfg).length > 10) {
+    runtime.error?.("zulip: configured accounts exceed the 10-account capacity of zulip.queue-checkpoint.v1 and zulip.reaction-triggers.v1; excess accounts may lose queue continuity or have reaction admissions rejected");
+  }
   const reactionLedger = openCompatibleKeyedStore<{ keys: string[]; pendingAdmissions?: string[] }>(core.state, {
     namespace: "zulip.reaction-triggers.v1", maxEntries: 10, overflowPolicy: "reject-new",
   });
@@ -2330,7 +2333,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
         checkpointFailures = 0;
         return true;
       } catch (error) {
-        runtime.error?.(`zulip: queue checkpoint save failed; admissions paused: ${String(error)}`);
+        runtime.error?.(`zulip: queue checkpoint save failed; admissions paused: ${String(error)} (account=${account.accountId}, namespace=zulip.queue-checkpoint.v1, account capacity=10)`);
         checkpointFailures++;
         if (checkpointFailures >= 5) {
           try { await checkpointStore!.disable(); }
@@ -2865,6 +2868,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
       if (abortedMessagePreservationFailed) throw abortedMessagePreservationError;
       if (opts.abortSignal?.aborted) break;
       if (!await saveCheckpoint()) continue;
+      let pollingRequest = true;
       try {
         connection.polling = true;
         const response = await getZulipEventsWithRetry(client, {
@@ -2876,12 +2880,13 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
           dontBlock: false,
           onHealthChanged: healthy => { connection.polling = healthy; },
         });
+        pollingRequest = false;
 
         if (response.result === "error") {
           connection.polling = false;
           const msg = response.msg ?? "";
           const isBadQueue =
-            response.code === "BAD_EVENT_QUEUE_ID" || msg.toLowerCase().includes("bad event queue");
+            response.code === "BAD_EVENT_QUEUE_ID" || (!response.code && msg.toLowerCase().includes("bad event queue"));
           if (isBadQueue) {
             await replaceQueue();
             resetPollBackoff();
@@ -3100,7 +3105,8 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
           break;
         }
         const errStr = String(err);
-        if ((err as { code?: string })?.code === "BAD_EVENT_QUEUE_ID" || /bad[ _]event[ _]queue/i.test(errStr)) {
+        const code = (err as { code?: string })?.code;
+        if (code === "BAD_EVENT_QUEUE_ID" || (pollingRequest && !code && /bad[ _]event[ _]queue/i.test(errStr))) {
           await replaceQueue();
           resetPollBackoff();
           continue;

@@ -5842,7 +5842,7 @@ describe("reaction continuation ingress", () => {
       expect(registerZulipQueueMock).toHaveBeenCalledTimes(optedIn ? 1 : 0);
       expect(getZulipEventsWithRetryMock.mock.calls[0][1].queueId).toBe(optedIn ? "queue-1" : "pre-poll");
     });
-    it.each(["response", "thrown"])("replaces an expired saved queue after a %s error with a smaller cursor and an explicit gap", async form => {
+    it.each(["response", "thrown", "legacy thrown"])("replaces an expired saved queue after a %s error with a smaller cursor and an explicit gap", async form => {
       vi.stubEnv("OPENCLAW_ALLOW_MULTI_GATEWAY", "");
       enableDurableInboundJournal();
       const { openZulipQueueCheckpoint } = await import("./queue-checkpoint.js");
@@ -5853,6 +5853,7 @@ describe("reaction continuation ingress", () => {
       const controller = new AbortController();
       getZulipEventsWithRetryMock.mockImplementationOnce(async () => {
         if (form === "thrown") throw Object.assign(new Error("BAD_EVENT_QUEUE_ID"), { code: "BAD_EVENT_QUEUE_ID" });
+        if (form === "legacy thrown") throw new Error("Bad event queue id");
         return { result: "error", code: "BAD_EVENT_QUEUE_ID", msg: "Bad event queue" };
       }).mockImplementationOnce(async () => ({ result: "success", events: [{ id: 1, type: "heartbeat" }] }))
         .mockImplementationOnce(async () => { controller.abort(); return { result: "success", events: [] }; });
@@ -5909,6 +5910,47 @@ describe("reaction continuation ingress", () => {
   });
 
   describe("REAL-storage Phase A release gate", () => {
+    it("warns when eleven configured accounts exceed keyed-store capacity", async () => {
+      vi.stubEnv("OPENCLAW_ALLOW_MULTI_GATEWAY", "");
+      const fixture = await realIngressFixture();
+      state.core.config.channels.zulip.accounts = Object.fromEntries(["default", ...Array.from({ length: 10 }, (_, index) => `account-${index}`)].map(id => [id, {}]));
+      const runtime = { log: vi.fn(), error: vi.fn(), exit: vi.fn() };
+      try {
+        await runMonitorOnce(undefined, runtime);
+        expect(runtime.error).toHaveBeenCalledWith(expect.stringContaining("10-account capacity of zulip.queue-checkpoint.v1 and zulip.reaction-triggers.v1"));
+        for (const namespace of ["zulip.queue-checkpoint.v1", "zulip.reaction-triggers.v1"]) {
+          const options = state.core.state!.openKeyedStore.mock.calls.find(([options]) => options.namespace === namespace)![0];
+          const store = state.core.state!.openKeyedStore(options);
+          const ids = Object.keys(state.core.config.channels.zulip.accounts);
+          for (const id of ids.slice(0, 10)) {
+            await store.register(id, namespace.includes("reaction") ? { keys: [] } : {
+              version: 1, realmOrigin: "https://zulip.example", botUserId: "999", registrationFingerprint: "fixture", queueId: "fixture", lastEventId: 0,
+            });
+          }
+          expect(() => store.register(ids[10], { keys: [] })).toThrow();
+          expect(await store.entries()).toHaveLength(10);
+        }
+      } finally { await fixture.dispose(); }
+    });
+
+    it.each(["batch", "structured polling"])("does not replace the event queue for bad-queue text in a %s error", async source => {
+      const poll = getZulipEventsWithRetryMock.getMockImplementation()!;
+      const controller = new AbortController();
+      state.autoAbort = false;
+      let failed = false;
+      const runtime = { log: vi.fn((line: string) => {
+        if (source === "batch" && !failed && line.includes("poll ok")) { failed = true; throw new Error("Bad event queue in logging backend"); }
+      }), error: vi.fn(() => { controller.abort(); }), exit: vi.fn() };
+      if (source === "structured polling") getZulipEventsWithRetryMock.mockRejectedValueOnce(Object.assign(new Error("Bad event queue in upstream diagnostic"), { code: "OTHER_ERROR" }));
+      else getZulipEventsWithRetryMock.mockResolvedValueOnce({ result: "success", events: [] });
+      getZulipEventsWithRetryMock.mockImplementationOnce(async () => { controller.abort(); return { result: "success", events: [] }; });
+      try {
+        await runMonitorOnce(controller, runtime);
+        expect(registerZulipQueueMock).toHaveBeenCalledTimes(1);
+        expect(runtime.error).toHaveBeenCalledWith(expect.stringContaining("zulip polling error"));
+      } finally { controller.abort(); getZulipEventsWithRetryMock.mockReset().mockImplementation(poll); }
+    });
+
     const prepareApprovalReplay = async (ageMs = 0) => {
       const fixture = await realIngressFixture();
       const approvalId = "9f832b3e-561c-47df-a95c-beb76511a55a";
@@ -5922,6 +5964,19 @@ describe("reaction continuation ingress", () => {
       await fixture.raw.enqueue(fixture.id(message.id), { message, receivedAt: Date.now(), identityFingerprint: fingerprintZulipDurableInboundIdentity(testDurableIdentity()) }, { receivedAt: Date.now() - ageMs });
       return { ...fixture, approvalId };
     };
+
+    it("completes unauthorized well-formed approval replay as a logged no-op", async () => {
+      const fixture = await prepareApprovalReplay();
+      state.core.config.channels.zulip.allowFrom = ["other@example.test"];
+      const runtime = { log: vi.fn(), error: vi.fn(), exit: vi.fn() };
+      try {
+        await runMonitorOnce(undefined, runtime);
+        expect(await fixture.raw.listPending({ limit: "all" })).toEqual([]);
+        expect(runtime.log).toHaveBeenCalledWith(expect.stringContaining("recognized no-op"));
+        expect(approvalGatewayMocks.resolve).not.toHaveBeenCalled();
+        expect(state.core.channel.inbound.dispatch).not.toHaveBeenCalled();
+      } finally { await fixture.dispose(); }
+    });
 
     it("completes replayed approvals as logged no-ops when no approvers are configured", async () => {
       const fixture = await prepareApprovalReplay();

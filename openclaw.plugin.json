@@ -159,6 +159,20 @@
           "zulipStreamRule": {
             "type": "object",
             "properties": {
+              "chatmode": {
+                "type": "string",
+                "enum": [
+                  "oncall",
+                  "onmessage",
+                  "onchar"
+                ]
+              },
+              "oncharPrefixes": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
               "enabled": {
                 "type": "boolean"
               },
@@ -305,6 +319,20 @@
                 "additionalProperties": {
                   "type": "object",
                   "properties": {
+                    "chatmode": {
+                      "type": "string",
+                      "enum": [
+                        "oncall",
+                        "onmessage",
+                        "onchar"
+                      ]
+                    },
+                    "oncharPrefixes": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
                     "enabled": {
                       "type": "boolean"
                     },
@@ -892,6 +920,20 @@
             "additionalProperties": {
               "type": "object",
               "properties": {
+                "chatmode": {
+                  "type": "string",
+                  "enum": [
+                    "oncall",
+                    "onmessage",
+                    "onchar"
+                  ]
+                },
+                "oncharPrefixes": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
                 "enabled": {
                   "type": "boolean"
                 },

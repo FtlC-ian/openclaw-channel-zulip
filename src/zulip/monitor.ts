@@ -864,8 +864,6 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
     const messageAccount = opts.getConfig
       ? await resolveZulipRuntimeAccount({ cfg, accountId: opts.accountId })
       : account;
-    const oncharPrefixes = resolveOncharPrefixes(messageAccount.oncharPrefixes);
-    const oncharEnabled = messageAccount.chatmode === "onchar";
 
     const mediaMaxBytes =
       (messageAccount.config.mediaMaxMb || cfg.agents?.defaults?.mediaMaxMb || 5) * 1024 * 1024;
@@ -944,6 +942,8 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
     });
 
     const rawText = stripHtmlToText(message.content ?? "");
+    const oncharPrefixes = resolveOncharPrefixes(inboundStreamPolicy?.oncharPrefixes ?? messageAccount.oncharPrefixes);
+    const oncharEnabled = (inboundStreamPolicy?.chatmode ?? messageAccount.chatmode) === "onchar";
     const oncharResult = stripOncharPrefix(rawText, oncharPrefixes);
     const oncharTriggered = oncharEnabled && oncharResult.triggered;
     const bodySource = oncharTriggered ? oncharResult.stripped : rawText;

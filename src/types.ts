@@ -51,6 +51,8 @@ export type ZulipActionTierConfig = {
 };
 
 export type ZulipStreamRule = {
+  chatmode?: ZulipChatMode;
+  oncharPrefixes?: string[];
   topicHistory?: ZulipTopicHistoryConfig;
   /** Enable or disable inbound processing for the selected stream. */
   enabled?: boolean;

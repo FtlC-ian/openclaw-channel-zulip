@@ -417,6 +417,29 @@ stream metadata is unavailable.
 These rules govern inbound activation only. Outbound send, read, search, and
 react actions follow the messages tier below.
 
+#### Per-stream chat modes (opt-in)
+
+Set `chatmode` and optionally `oncharPrefixes` in a stream override, using the
+same values as the account settings:
+
+```json
+{
+  "chatmode": "oncall",
+  "streamOverrides": {
+    "bot lab": { "chatmode": "onmessage" },
+    "18": { "chatmode": "onchar", "oncharPrefixes": ["!", ">>"] }
+  }
+}
+```
+
+Other streams retain the account mode. `oncall` requires a mention;
+`onmessage` accepts ordinary messages; `onchar` accepts a configured leading
+prefix or a mention. Prefixes inherit from the account when omitted. Name and
+ID precedence applies field by field. A mode sets the mention requirement,
+then an explicit `requireMention` in the same rule wins (including the existing
+`requireMention: false` escape from onchar gating). All authorization and topic
+filters still apply; DMs retain the account mode.
+
 ### Message action tiers
 
 The shared `message` tool is gated per account by `channels.zulip.actionTiers`:

@@ -107,6 +107,8 @@ const TopicHistorySchema = z.object({
 }).strict();
 const ZulipStreamRuleSchema = z
   .object({
+    chatmode: z.enum(["oncall", "onmessage", "onchar"]).optional(),
+    oncharPrefixes: z.array(z.string()).optional(),
     enabled: z.boolean().optional(),
     requireMention: z.boolean().optional(),
     allowedTopics: z.array(z.string()).optional(),

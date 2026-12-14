@@ -3911,6 +3911,31 @@ describe("reaction continuation ingress", () => {
     },
   );
 
+  it.each([
+    { accountMode: "oncall", mode: "onmessage", content: "hello", expected: 1 },
+    { accountMode: "onmessage", mode: "oncall", content: "hello", expected: 0 },
+    { accountMode: "onmessage", mode: "onchar", content: "hello", expected: 0 },
+    { accountMode: "oncall", mode: "onchar", content: "$ hello", expected: 1 },
+    { accountMode: "onchar", mode: "onchar", content: "! hello", expected: 0 },
+    { accountMode: "onchar", mode: "onmessage", content: "hello", expected: 1 },
+  ])("stream chatmode $accountMode -> $mode: $content", async ({ accountMode, mode, content, expected }) => {
+    state.account.chatmode = accountMode;
+    state.account.requireMention = accountMode !== "onmessage";
+    state.account.oncharPrefixes = ["!"];
+    state.account.config.streamOverrides = { "4": { chatmode: mode, oncharPrefixes: ["$"] } };
+    state.core.channel.groups.resolveRequireMention.mockImplementation(
+      ({ requireMentionOverride }) => requireMentionOverride ?? false,
+    );
+    state.pollResponses = [{ result: "success", events: [{ id: 1, type: "message",
+      message: { ...makeChannelMessage(3190 + ["oncall", "onmessage", "onchar"].indexOf(accountMode) * 10 + ["oncall", "onmessage", "onchar"].indexOf(mode)), content },
+    }] }];
+    await runMonitorOnce();
+    expect(state.core.channel.reply.dispatchReplyWithBufferedBlockDispatcher).toHaveBeenCalledTimes(expected);
+    if (expected && mode === "onchar") {
+      expect(state.core.channel.inbound.buildContext).toHaveReturnedWith(expect.objectContaining({ Body: expect.not.stringContaining("$") }));
+    }
+  });
+
   it("preserves onchar gating for DMs and its authorized control-command bypass", async () => {
     state.account.chatmode = "onchar";
     state.account.config = {

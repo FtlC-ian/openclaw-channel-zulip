@@ -108,24 +108,44 @@ Do not install this release on an older host or unsupported Node version. Valida
 host and runtime upgrades separately in an isolated environment before changing
 production.
 
-### First install from npm (recommended)
+### First install
 
-For a new installation, use this project's npm package:
+The same release is published in two places. They contain the same code; only the
+package name differs.
 
-```sh
-openclaw plugins install openclaw-channel-zulip
-```
+| Source | Package | Install command |
+| --- | --- | --- |
+| ClawHub | `@ftlc-ian/openclaw-channel-zulip` | `openclaw plugins install clawhub:@ftlc-ian/openclaw-channel-zulip` |
+| npm | `openclaw-channel-zulip` | `openclaw plugins install npm:openclaw-channel-zulip` |
 
-For an existing tracked npm installation, use [`openclaw plugins update zulip`](#updating)
-instead of repeating the install. The npm package name is `openclaw-channel-zulip`;
-the runtime plugin id is `zulip`. `plugins install` has no `--wait` option.
+Either way the runtime plugin id is `zulip`. Recent OpenClaw hosts install
+package names from ClawHub by default and do not fall back to npm, so the bare
+`openclaw plugins install openclaw-channel-zulip` fails with "Package not found
+on ClawHub". Use one of the prefixed forms above. `plugins install` has no
+`--wait` option.
 
-The project's [ClawHub listing](https://clawhub.ai/ftlc-ian/skills/openclaw-zulip-channel)
-is an install/setup **skill** that points to this npm package, not a separately
-installable ClawHub plugin artifact. A similarly named plugin from another
-publisher is not this project. Keep npm as the installation source unless an
-exact project-owned plugin artifact and its reviewed, installable version have
-been verified.
+**ClawHub.** The install shows ClawHub's security audit for the exact version and
+asks you to consent to the plugin's declared capabilities (pass
+`--accept-capabilities` in a non-interactive shell). On OpenClaw 2026.12.10 and
+2026.12.11, `openclaw plugins inspect zulip` then reports trust reason
+`provenance-invalid` and the Gateway warns that it cannot verify where the plugin
+came from. That is how these hosts label every community (non-official) ClawHub
+plugin; the plugin still loads and works. The npm install reports
+`third-party-npm` instead.
+
+**npm.** Installing from npm warns that the source is outside ClawHub review and
+asks for confirmation; pass `--force` in a non-interactive shell after reviewing
+the package. To pin a release, add `@<version>` (for example
+`npm:openclaw-channel-zulip@2026.12.0`).
+
+For an existing installation, use [`openclaw plugins update zulip`](#updating)
+instead of repeating the install; it follows the source the plugin was installed
+from.
+
+The project also has a separate ClawHub **skill**,
+[`openclaw-zulip-channel`](https://clawhub.ai/ftlc-ian/skills/openclaw-zulip-channel),
+that walks an agent through setup. It is not the plugin. A similarly named
+plugin from another publisher is a different project.
 
 ### Manual (for development or customization)
 
@@ -820,7 +840,7 @@ For the simplest “reply in monitored streams” setup, use `groupPolicy: "open
 
 ## Updating
 
-### Tracked npm installation
+### Tracked ClawHub or npm installation
 
 Update the existing install record by runtime plugin id:
 

@@ -1,6 +1,8 @@
 import type { ZulipAccountConfig, ZulipStreamRule } from "../types.js";
 
 export type ResolvedZulipInboundStreamPolicy = {
+  chatmode?: ZulipStreamRule["chatmode"];
+  oncharPrefixes?: string[];
   enabled: boolean;
   topicHistory?: ZulipAccountConfig["topicHistory"];
   requireMention?: boolean;
@@ -147,6 +149,13 @@ export function resolveZulipInboundStreamPolicy(params: {
     }
     if (rule.enabled !== undefined) {
       policy.enabled = rule.enabled;
+    }
+    if (rule.chatmode !== undefined) {
+      policy.chatmode = rule.chatmode;
+      policy.requireMention = rule.chatmode !== "onmessage";
+    }
+    if (rule.oncharPrefixes !== undefined) {
+      policy.oncharPrefixes = rule.oncharPrefixes;
     }
     if (rule.requireMention !== undefined) {
       policy.requireMention = rule.requireMention;

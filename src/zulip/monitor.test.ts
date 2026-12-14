@@ -4322,6 +4322,452 @@ describe("reaction continuation ingress", () => {
     },
   );
 
+  it.each([
+    { accountMode: "oncall", mode: "onmessage", content: "hello", expected: 1 },
+    { accountMode: "onmessage", mode: "oncall", content: "hello", expected: 0 },
+    { accountMode: "onmessage", mode: "onchar", content: "hello", expected: 0 },
+    { accountMode: "oncall", mode: "onchar", content: "$ hello", expected: 1 },
+    { accountMode: "onchar", mode: "onchar", content: "! hello", expected: 0 },
+    { accountMode: "onchar", mode: "onmessage", content: "hello", expected: 1 },
+  ])("stream chatmode $accountMode -> $mode: $content", async ({ accountMode, mode, content, expected }) => {
+    state.account.chatmode = accountMode;
+    state.account.requireMention = accountMode !== "onmessage";
+    state.account.oncharPrefixes = ["!"];
+    state.account.config.streamOverrides = { "4": { chatmode: mode, oncharPrefixes: ["$"] } };
+    state.core.channel.groups.resolveRequireMention.mockImplementation(
+      ({ requireMentionOverride }) => requireMentionOverride ?? false,
+    );
+    state.pollResponses = [{ result: "success", events: [{ id: 1, type: "message",
+      message: { ...makeChannelMessage(3190 + ["oncall", "onmessage", "onchar"].indexOf(accountMode) * 10 + ["oncall", "onmessage", "onchar"].indexOf(mode)), content },
+    }] }];
+    await runMonitorOnce();
+    expect(state.core.channel.reply.dispatchReplyWithBufferedBlockDispatcher).toHaveBeenCalledTimes(expected);
+    if (expected && mode === "onchar") {
+      expect(state.core.channel.inbound.buildContext).toHaveReturnedWith(expect.objectContaining({ Body: expect.not.stringContaining("$") }));
+    }
+  });
+
+  describe("sticky engagement ingress", () => {
+    let nextId = 98710000;
+    const sender = "user8@zlp.pubnerd.app";
+    function configure(config: Record<string, unknown> = {}) {
+      state.account.requireMention = true;
+      state.account.chatmode = "oncall";
+      state.account.oncharPrefixes = ["!"];
+      state.account.config = { ...state.account.config, groupPolicy: "allowlist", groupAllowFrom: [sender, "bob@example.test"],
+        engagement: { enabled: true, ...config } };
+      state.core.channel.groups.resolveRequireMention.mockImplementation(({ requireMentionOverride }) => requireMentionOverride);
+    }
+    async function sequence(steps: Array<{ content: string; dispatches: number; elapsed?: number; patch?: Record<string, unknown>; event?: Record<string, unknown>; before?: () => void | Promise<void> }>) {
+      const poll = getZulipEventsWithRetryMock.getMockImplementation()!;
+      let now = Date.now();
+      const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+      let expected = 0;
+      const waitForDispatches = async () => {
+        for (let attempt = 0; attempt < 100 && state.core.channel.inbound.dispatch.mock.calls.length !== expected; attempt++) {
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        if (state.core.channel.inbound.dispatch.mock.calls.length !== expected) state.abortController?.abort();
+        expect(state.core.channel.inbound.dispatch).toHaveBeenCalledTimes(expected);
+      };
+      for (const step of steps) {
+        getZulipEventsWithRetryMock.mockImplementationOnce(async () => {
+          await waitForDispatches();
+          now += step.elapsed ?? 0;
+          await step.before?.();
+          expected = step.dispatches;
+          return { result: "success", events: [{ id: ++nextId, ...(step.event ?? { type: "message", message: {
+            ...makeChannelMessage(nextId), timestamp: Math.floor(now / 1000), content: step.content, ...(step.patch ?? {}),
+          } }), }] };
+        });
+      }
+      getZulipEventsWithRetryMock.mockImplementationOnce(async () => {
+        await waitForDispatches();
+        state.abortController?.abort();
+        return { result: "success", events: [] };
+      });
+      try { await runMonitorOnce(); }
+      finally {
+        clock.mockRestore();
+        getZulipEventsWithRetryMock.mockReset().mockImplementation(poll);
+      }
+      expect(state.core.channel.inbound.dispatch).toHaveBeenCalledTimes(expected);
+    }
+    it.each(["oncall", "onchar", "stream-onchar"])("follows addressed topics and resets the idle TTL: %s", async mode => {
+      configure();
+      if (mode === "onchar") state.account.chatmode = "onchar";
+      if (mode === "stream-onchar") state.account.config.streamOverrides = { "4": { chatmode: "onchar", oncharPrefixes: ["$"] } };
+      await sequence([
+        { content: "unaddressed", dispatches: 0 },
+        { content: mode === "stream-onchar" ? "$ hello" : mode === "onchar" ? "! hello" : "hello", patch: mode === "oncall" ? { flags: ["mentioned"] } : {}, dispatches: 1 },
+        { content: "follow up", elapsed: 29 * 60_000, dispatches: 2 },
+        { content: "another follow up", elapsed: 29 * 60_000, dispatches: 3 },
+        { content: "expired", elapsed: 30 * 60_000, dispatches: 3 },
+      ]);
+    });
+    it("opens engagement before the addressing turn finishes durable admission", async () => {
+      configure();
+      enableDurableInboundJournal();
+      state.autoAbort = false;
+      const controller = new AbortController();
+      const queue = state.core.state.openChannelIngressQueue({ accountId: "default" });
+      const enqueue = queue.enqueue.getMockImplementation()!;
+      let release!: () => void;
+      const blocked = new Promise<void>(resolve => { release = resolve; });
+      let entered!: () => void;
+      const admissionStarted = new Promise<void>(resolve => { entered = resolve; });
+      queue.enqueue.mockImplementationOnce(async (...args: any[]) => {
+        entered();
+        await blocked;
+        return enqueue(...args);
+      });
+      const addressed = { ...makeChannelMessage(++nextId), flags: ["mentioned"] };
+      const followup = makeChannelMessage(++nextId);
+      state.pollResponses = [{ events: [addressed, followup].map((message, index) => ({ id: index + 1, type: "message", message })) }];
+      const running = runMonitorOnce(controller);
+      try {
+        await admissionStarted;
+        await vi.waitFor(() => expect(state.core.channel.groups.resolveRequireMention).toHaveBeenCalledTimes(2));
+        expect(state.core.channel.inbound.dispatch).not.toHaveBeenCalled();
+        release();
+        await vi.waitFor(() => expect(state.core.channel.inbound.dispatch).toHaveBeenCalledTimes(2));
+        expect(state.core.channel.inbound.dispatch.mock.calls.map(([input]) => input.ctxPayload.MessageSid))
+          .toEqual(expect.arrayContaining([String(addressed.id), String(followup.id)]));
+      } finally {
+        release();
+        controller.abort();
+        await running;
+      }
+    });
+    it.each(["stop", "expiry"])("durable retries cannot reopen engagement after %s", async closure => {
+      configure({ idleTtlMinutes: 1 });
+      const { createZulipDurableInboundMessageId } = await import("./durable-receive.js");
+      const id = ++nextId;
+      const durableId = createZulipDurableInboundMessageId({ identity: testDurableIdentity(), accountId: "default", messageId: String(id) });
+      enableDurableInboundJournal({ completedLookupFailureIds: [durableId] });
+      let releaseReplay!: () => void;
+      const replayAllowed = new Promise<void>(resolve => { releaseReplay = resolve; });
+      fetchZulipStreamMock.mockImplementationOnce(async () => {
+        await replayAllowed;
+        return { id: "4", name: "debbie" };
+      });
+      const patch = { id, flags: ["mentioned"], timestamp: Math.floor(Date.now() / 1000) };
+      try {
+        await sequence([
+          { content: "hello", patch: { flags: ["mentioned"] }, dispatches: 1 },
+          { content: "retry address", patch, dispatches: 1 },
+          { content: closure === "stop" ? "/unlisten" : "expired", elapsed: closure === "stop" ? 1000 : 60_000, dispatches: 1 },
+          { content: "release replay", dispatches: 2, before: releaseReplay },
+          { content: "must remain closed", dispatches: 2 },
+        ]);
+        expect(fetchZulipStreamMock).toHaveBeenCalledWith(state.client, "4");
+      } finally { releaseReplay(); }
+    });
+    it.each(["stop", "expiry"])("stale live redelivery cannot reopen engagement after %s", async closure => {
+      configure({ idleTtlMinutes: 1 });
+      enableDurableInboundJournal();
+      const id = ++nextId;
+      const patch = { id, flags: ["mentioned"], timestamp: Math.floor(Date.now() / 1000) };
+      await sequence([
+        { content: "hello", patch, dispatches: 1 },
+        { content: closure === "stop" ? "/unlisten" : "expired", elapsed: closure === "stop" ? 0 : 60_000, dispatches: 1 },
+        { content: "duplicate hello", patch, dispatches: 1 },
+        { content: "must remain closed", dispatches: 1 },
+        { content: "old address with unseen ID", patch: { flags: ["mentioned"], timestamp: patch.timestamp - 1 }, dispatches: 2 },
+        { content: "still closed", dispatches: 2 },
+      ]);
+    });
+
+    it.each(["deferred", "duplicate"])("closes engagement even when stop admission is %s", async admission => {
+      configure();
+      enableDurableInboundJournal();
+      vi.stubEnv("OPENCLAW_ALLOW_MULTI_GATEWAY", "");
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      state.autoAbort = false;
+      const controller = new AbortController();
+      const runtime = { log: vi.fn(), error: vi.fn(), exit: vi.fn() };
+      const poll = getZulipEventsWithRetryMock.getMockImplementation()!;
+      const queue = state.core.state.openChannelIngressQueue({ accountId: "default" });
+      const enqueue = queue.enqueue.getMockImplementation()!;
+      let stopAdmissions = 0;
+      queue.enqueue.mockImplementation(async (...args: any[]) => {
+        if (args[1]?.message?.content !== "/unlisten") return enqueue(...args);
+        stopAdmissions++;
+        if (admission === "deferred") throw new Error("stop admission unavailable");
+        const result = await enqueue(...args);
+        return { ...result, kind: "pending", duplicate: true };
+      });
+      const messages = [
+        { ...makeChannelMessage(++nextId), flags: ["mentioned"] },
+        { ...makeChannelMessage(++nextId), content: "/unlisten" },
+        { ...makeChannelMessage(++nextId), content: "must remain closed" },
+      ].map(message => ({ ...message, timestamp: Math.floor(Date.now() / 1000) }));
+      for (const message of messages) {
+        getZulipEventsWithRetryMock.mockImplementationOnce(async () => ({ events: [{ id: message.id, type: "message", message }] }));
+      }
+      getZulipEventsWithRetryMock.mockImplementationOnce(async () => { controller.abort(); return { events: [] }; });
+      let done = false;
+      const running = runMonitorOnce(controller, runtime).finally(() => { done = true; });
+      try {
+        await pumpUntil(() => done);
+        await running;
+        expect(stopAdmissions).toBe(1);
+        if (admission === "deferred") expect(runtime.error).toHaveBeenCalledWith(expect.stringContaining("durable inbound deferred"));
+        expect(state.core.channel.inbound.dispatch.mock.calls.map(([input]) => input.ctxPayload.MessageSid))
+          .toEqual([String(messages[0].id)]);
+      } finally {
+        controller.abort();
+        await running;
+        getZulipEventsWithRetryMock.mockReset().mockImplementation(poll);
+        vi.useRealTimers();
+      }
+    });
+    it("an older replayed stop does not close a newer window", async () => {
+      configure();
+      const { createZulipDurableInboundMessageId } = await import("./durable-receive.js");
+      const stopId = ++nextId;
+      const durableId = createZulipDurableInboundMessageId({ identity: testDurableIdentity(), accountId: "default", messageId: String(stopId) });
+      enableDurableInboundJournal({ completedLookupFailureIds: [durableId] });
+      let releaseReplay!: () => void;
+      const replayAllowed = new Promise<void>(resolve => { releaseReplay = resolve; });
+      fetchZulipStreamMock.mockImplementationOnce(async () => { await replayAllowed; return { id: "4", name: "debbie" }; });
+      const queue = state.core.state.openChannelIngressQueue({ accountId: "default" });
+      const complete = queue.complete.getMockImplementation()!;
+      let completed!: () => void;
+      const replayCompleted = new Promise<void>(resolve => { completed = resolve; });
+      queue.complete.mockImplementation(async (...args: any[]) => {
+        const result = await complete(...args);
+        if (args[0] === durableId) completed();
+        return result;
+      });
+      try {
+        await sequence([
+          { content: "hello", patch: { flags: ["mentioned"] }, dispatches: 1 },
+          { content: "/unlisten", patch: { id: stopId }, elapsed: 1000, dispatches: 1 },
+          { content: "new address", patch: { flags: ["mentioned"] }, elapsed: 1000, dispatches: 2 },
+          { content: "release replay", patch: { subject: "other topic" }, dispatches: 2, before: releaseReplay },
+          { content: "new window still open", dispatches: 3, before: async () => { await replayCompleted; } },
+        ]);
+      } finally { releaseReplay(); }
+    });
+    it("an older unseen live stop does not close a newer window", async () => {
+      configure();
+      const oldTimestamp = Math.floor(Date.now() / 1000);
+      await sequence([
+        { content: "hello", patch: { flags: ["mentioned"] }, dispatches: 1 },
+        { content: "/unlisten", elapsed: 1000, dispatches: 1 },
+        { content: "new address", patch: { flags: ["mentioned"] }, elapsed: 1000, dispatches: 2 },
+        { content: "/unlisten", patch: { timestamp: oldTimestamp }, dispatches: 2 },
+        { content: "new window still open", dispatches: 3 },
+      ]);
+    });
+    it("an unauthorized sender cannot end another participant's engagement", async () => {
+      configure();
+      await sequence([
+        { content: "hello", patch: { flags: ["mentioned"] }, dispatches: 1 },
+        { content: "/unlisten", patch: { sender_id: 666, sender_email: "stranger@example.test" }, dispatches: 1 },
+        { content: "still following", dispatches: 2 },
+      ]);
+    });
+    it("does not treat /unlisten now as the exact stop command", async () => {
+      configure();
+      await sequence([
+        { content: "hello", patch: { flags: ["mentioned"] }, dispatches: 1 },
+        { content: "/unlisten now", dispatches: 2 },
+        { content: "still following", dispatches: 3 },
+      ]);
+    });
+
+    it.each([-5, 5])("uses Zulip message time for stop guards with host skew %s seconds", async skew => {
+      configure();
+      const zulipTime = Math.floor(Date.now() / 1000) - skew;
+      await sequence([
+        { content: "hello", patch: { flags: ["mentioned"], timestamp: zulipTime }, dispatches: 1 },
+        { content: "/unlisten", patch: { timestamp: zulipTime }, elapsed: 1000, dispatches: 1 },
+        { content: "closed", patch: { timestamp: zulipTime }, dispatches: 1 },
+        { content: "old address", patch: { flags: ["mentioned"], timestamp: zulipTime - 1 }, dispatches: 2 },
+        { content: "still closed", patch: { timestamp: zulipTime }, dispatches: 2 },
+        { content: "new address in the same Zulip second", patch: { flags: ["mentioned"], timestamp: zulipTime }, dispatches: 3 },
+        { content: "new window", patch: { timestamp: zulipTime }, dispatches: 4 },
+      ]);
+    });
+    it.each([-5, 5])("uses the last Zulip message time at idle expiry with host skew %s seconds", async skew => {
+      configure({ idleTtlMinutes: 1 });
+      const zulipTime = Math.floor(Date.now() / 1000) - skew;
+      await sequence([
+        { content: "hello", patch: { flags: ["mentioned"], timestamp: zulipTime }, dispatches: 1 },
+        { content: "expired", elapsed: 60_000, dispatches: 1 },
+        { content: "later Zulip address received late", patch: { flags: ["mentioned"], timestamp: zulipTime + 1 }, dispatches: 2 },
+        { content: "new window", patch: { timestamp: zulipTime + 1 }, dispatches: 3 },
+      ]);
+    });
+    it("accepts a same-Zulip-second stop when opening is processed in a later host second", async () => {
+      configure();
+      const zulipTime = Math.floor(Date.now() / 1000) - 1;
+      await sequence([
+        { content: "hello", patch: { flags: ["mentioned"], timestamp: zulipTime }, dispatches: 1 },
+        { content: "/unlisten", patch: { timestamp: zulipTime }, dispatches: 1 },
+        { content: "closed", dispatches: 1 },
+      ]);
+    });
+    it.each([undefined, null, Number.NaN, Number.POSITIVE_INFINITY])("a live authorized stop closes without a usable timestamp: %s", async timestamp => {
+      configure();
+      await sequence([
+        { content: "hello", patch: { flags: ["mentioned"] }, dispatches: 1 },
+        { content: "/unlisten", patch: { timestamp }, dispatches: 1 },
+        { content: "closed", dispatches: 1 },
+      ]);
+    });
+
+    it.each(["direct", "group"])("keeps %s DMs exempt from sticky engagement", async kind => {
+      configure();
+      state.account.chatmode = "onchar";
+      const recipients = makePrivateMessage(++nextId).display_recipient;
+      if (kind === "group") recipients.push({ id: 777, email: "other@example.test", full_name: "Other" });
+      const patch = { type: "private", display_recipient: recipients };
+      await sequence([
+        { content: "! hello", patch, dispatches: 1 },
+        { content: "unprefixed followup", patch, dispatches: 1 },
+      ]);
+      const peer = kind === "group" ? "group:123,777" : sender;
+      expect(state.core.channel.routing.resolveAgentRoute).toHaveBeenCalledWith(expect.objectContaining({
+        peer: { kind: "direct", id: peer },
+      }));
+      expect(state.core.channel.inbound.dispatch.mock.calls[0][0].ctxPayload).toMatchObject({
+        ChatType: "direct", To: `user:${peer}`,
+      });
+    });
+
+    it("is disabled by default", async () => {
+      configure();
+      delete state.account.config.engagement;
+      await sequence([{ content: "hello", patch: { flags: ["mentioned"] }, dispatches: 1 }, { content: "follow up", dispatches: 1 }]);
+    });
+    it("does not start engagement on unaddressed onmessage traffic", async () => {
+      configure();
+      state.account.requireMention = false;
+      state.account.chatmode = "onmessage";
+      await sequence([
+        { content: "ordinary traffic", dispatches: 1 },
+        { content: "now mention-gated", dispatches: 1, before: () => { state.account.requireMention = true; state.account.chatmode = "oncall"; } },
+      ]);
+    });
+    it("resets engagement when the monitor restarts", async () => {
+      configure();
+      await sequence([{ content: "hello", patch: { flags: ["mentioned"] }, dispatches: 1 }]);
+      state.core.channel.inbound.dispatch.mockClear();
+      await sequence([{ content: "after restart", dispatches: 0 }]);
+    });
+    it("keeps topics and streams isolated and allows another authorized topic participant", async () => {
+      configure();
+      await sequence([
+        { content: "hello", patch: { flags: ["mentioned"] }, dispatches: 1 },
+        { content: "other topic", patch: { subject: "different" }, dispatches: 1 },
+        { content: "other stream", patch: { stream_id: 5 }, dispatches: 1 },
+        { content: "same topic", patch: { sender_id: 124, sender_email: "bob@example.test", subject: "ZULIP-PLUGIN-PR" }, dispatches: 2 },
+      ]);
+    });
+    it("scopes sender engagement within the same topic", async () => {
+      configure({ scope: "sender" });
+      await sequence([
+        { content: "hello", patch: { flags: ["mentioned"] }, dispatches: 1 },
+        { content: "bob", patch: { sender_id: 124, sender_email: "bob@example.test" }, dispatches: 1 },
+        { content: "different topic", patch: { subject: "different" }, dispatches: 1 },
+        { content: "follow up", dispatches: 2 },
+      ]);
+    });
+    it("unauthorized senders neither start nor refresh engagement", async () => {
+      configure({ idleTtlMinutes: 1 });
+      const stranger = { sender_id: 666, sender_email: "stranger@example.test" };
+      await sequence([
+        { content: "hello", patch: { ...stranger, flags: ["mentioned"] }, dispatches: 0 },
+        { content: "not engaged", dispatches: 0 },
+        { content: "hello", patch: { flags: ["mentioned"] }, dispatches: 1 },
+        { content: "unauthorized followup", patch: stranger, elapsed: 59_000, dispatches: 1 },
+        { content: "expired", elapsed: 1000, dispatches: 1 },
+      ]);
+    });
+    it("ends early on an exact /unlisten without dispatching the stop message", async () => {
+      configure();
+      await sequence([
+        { content: "hello", patch: { flags: ["mentioned"] }, dispatches: 1 },
+        { content: "/UnLiStEn", dispatches: 1 },
+        { content: "no longer followed", dispatches: 1 },
+        { content: "hello again", patch: { flags: ["mentioned"] }, dispatches: 2 },
+        { content: "followed again", dispatches: 3 },
+      ]);
+    });
+    it("still enforces current group policy on engaged followups", async () => {
+      configure();
+      await sequence([
+        { content: "hello", patch: { flags: ["mentioned"] }, dispatches: 1 },
+        { content: "disabled", dispatches: 1, before: () => { state.account.config.groupPolicy = "disabled"; } },
+        { content: "revoked", dispatches: 1, before: () => { state.account.config.groupPolicy = "allowlist"; state.account.config.groupAllowFrom = ["other@example.test"]; } },
+      ]);
+    });
+    it.each([false, true])("question controls cannot refresh engagement, including admission finalization: %s", async finalizeDuringAdmission => {
+      configure({ idleTtlMinutes: 1 });
+      enableDurableInboundJournal();
+      state.core.channel.commands.shouldHandleTextCommands.mockReturnValue(true);
+      state.account.config.allowFrom = [sender];
+      const { zulipQuestionZformStore: store } = await import("./question-zform.js");
+      store.clear();
+      questionRuntimeMocks.registerChannelDelivery.mockClear();
+      questionRuntimeMocks.resolveOption.mockReset().mockResolvedValue({ status: "answered" });
+      const questionId = "ask_0123456789abcdef0123456789abcdef";
+      const preparation = store.prepare({ channelData: { askUser: { questionId, optionValues: ["Staging", "Production"] } },
+        presentation: { blocks: [{ type: "buttons", buttons: ["Staging", "Production"].map(optionValue => ({
+          label: optionValue, action: { type: "question", questionId, optionValue },
+        })) }] } }, "poll")!;
+      store.register({ preparation, accountId: "default", client: state.client,
+        conversation: { kind: "stream", stream: "4", topic: "zulip-plugin-pr" },
+        authorizedSenderId: sender, sourceMessageId: "9100", sourceText: preparation.pollContent! });
+      const intercept = vi.spyOn(store, "intercept");
+      try {
+        await sequence([
+          { content: "hello", patch: { flags: ["mentioned"] }, dispatches: 1 },
+          { content: "2", elapsed: 59_000, dispatches: 1, before: () => {
+            if (!finalizeDuringAdmission) return;
+            const queue = state.core.state.openChannelIngressQueue({ accountId: "default" });
+            const enqueue = queue.enqueue.getMockImplementation()!;
+            queue.enqueue.mockImplementationOnce(async (...args: any[]) => {
+              await questionRuntimeMocks.registerChannelDelivery.mock.calls[0][0].finalize("Expired");
+              vi.mocked(Date.now).mockReturnValue(Date.now() + 1000);
+              return enqueue(...args);
+            });
+          } },
+          { content: "expired followup", elapsed: 1000, dispatches: 1 },
+        ]);
+        expect(intercept).toHaveResolvedWith(expect.objectContaining({ recognized: !finalizeDuringAdmission }));
+        expect(questionRuntimeMocks.resolveOption).toHaveBeenCalledTimes(finalizeDuringAdmission ? 0 : 1);
+      } finally { intercept.mockRestore(); store.clear(); }
+    });
+    it("reaction continuations can follow engagement but never start or refresh it", async () => {
+      configure({ idleTtlMinutes: 1 });
+      state.account.config.streamOverrides = { "4": { chatmode: "onchar", oncharPrefixes: ["$"] } };
+      enableDurableInboundJournal();
+      state.account.config.reactionTriggers = { enabled: true };
+      const targetId = 98719999;
+      state.client.request.mockImplementation(async (path: string) => {
+        if (path === "/users/123") return { result: "success", user: { user_id: 123, email: sender, is_bot: false } };
+        if (path === "/users/666") return { result: "success", user: { user_id: 666, email: "stranger@example.test", is_bot: false } };
+        if (path.split("?")[0] === `/messages/${targetId}`) return { result: "success", message: { ...makeChannelMessage(targetId), sender_id: 999 } };
+        throw new Error(`Unexpected request ${path}`);
+      });
+      const reaction = (user_id: number) => ({ type: "reaction", op: "add", user_id,
+        message_id: targetId, emoji_name: "fast_forward", emoji_code: "23e9", reaction_type: "unicode_emoji" });
+      await sequence([
+        { content: "", event: reaction(123), dispatches: 0 },
+        { content: "not engaged", dispatches: 0 },
+        { content: "$ hello", dispatches: 1 },
+        { content: "", event: reaction(123), elapsed: 59_000, dispatches: 2 },
+        { content: "not extended by reaction", elapsed: 1000, dispatches: 2 },
+        { content: "", event: reaction(666), elapsed: 59_000, dispatches: 2 },
+        { content: "expired", elapsed: 1000, dispatches: 2 },
+      ]);
+    });
+  });
+
   it("preserves onchar gating for DMs and its authorized control-command bypass", async () => {
     state.account.chatmode = "onchar";
     state.account.config = {

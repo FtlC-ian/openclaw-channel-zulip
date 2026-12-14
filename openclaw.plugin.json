@@ -159,6 +159,20 @@
           "zulipStreamRule": {
             "type": "object",
             "properties": {
+              "chatmode": {
+                "type": "string",
+                "enum": [
+                  "oncall",
+                  "onmessage",
+                  "onchar"
+                ]
+              },
+              "oncharPrefixes": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
               "enabled": {
                 "type": "boolean"
               },
@@ -305,6 +319,20 @@
                 "additionalProperties": {
                   "type": "object",
                   "properties": {
+                    "chatmode": {
+                      "type": "string",
+                      "enum": [
+                        "oncall",
+                        "onmessage",
+                        "onchar"
+                      ]
+                    },
+                    "oncharPrefixes": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
                     "enabled": {
                       "type": "boolean"
                     },
@@ -800,6 +828,27 @@
                   }
                 },
                 "additionalProperties": false
+              },
+              "engagement": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "idleTtlMinutes": {
+                    "type": "number",
+                    "minimum": 1,
+                    "maximum": 1440
+                  },
+                  "scope": {
+                    "type": "string",
+                    "enum": [
+                      "topic",
+                      "sender"
+                    ]
+                  }
+                },
+                "additionalProperties": false
               }
             }
           }
@@ -892,6 +941,20 @@
             "additionalProperties": {
               "type": "object",
               "properties": {
+                "chatmode": {
+                  "type": "string",
+                  "enum": [
+                    "oncall",
+                    "onmessage",
+                    "onchar"
+                  ]
+                },
+                "oncharPrefixes": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
                 "enabled": {
                   "type": "boolean"
                 },
@@ -1392,6 +1455,27 @@
                 "enum": [
                   "zform",
                   "poll"
+                ]
+              }
+            },
+            "additionalProperties": false
+          },
+          "engagement": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "idleTtlMinutes": {
+                "type": "number",
+                "minimum": 1,
+                "maximum": 1440
+              },
+              "scope": {
+                "type": "string",
+                "enum": [
+                  "topic",
+                  "sender"
                 ]
               }
             },

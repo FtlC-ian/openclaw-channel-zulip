@@ -96,6 +96,16 @@ describe("Zulip inbound stream policy", () => {
     });
   });
 
+  it("lets the id chatmode override the name mode while inheriting its prefixes", () => {
+    const policy = resolveZulipInboundStreamPolicy({ streamId: "17", streamName: "GENERAL", config: {
+      streamOverrides: {
+        " General ": { chatmode: "onchar", oncharPrefixes: ["$"] },
+        "017": { chatmode: "onmessage" },
+      },
+    } });
+    expect(policy).toMatchObject({ chatmode: "onmessage", requireMention: false, oncharPrefixes: ["$"] });
+  });
+
   it("inherits a name disable when a higher-precedence id rule omits enabled", () => {
     const policy = resolveZulipInboundStreamPolicy({
       config: {

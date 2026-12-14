@@ -2,6 +2,32 @@
 
 Setting `actionTiers.messages: "off"` blocks shared/core outbound text, media, payload and poll delivery before credential resolution (including core-routed/scheduled sends). Normal inbound Zulip replies and lifecycle/progress messages use the internal reply path and remain enabled. The supported SDK provides no trusted tool-origin flag on outbound sends, so there is no payload-based bypass.
 
+## Outbound credentials and command authorization
+
+Outgoing message text, edits, upload captions, widget/poll text and topic names
+replace exact occurrences of resolved Zulip API keys from every configured
+account (including the environment-sourced default-account key), plus configured
+gateway auth token/password strings, with `[redacted]`. Secrets shorter than
+eight characters are ignored. Each redacted request logs one warning without
+the credential. Ordinary messages, edits and captions also append this notice
+once, including when only the topic was redacted:
+
+> ⚠️ A credential was removed from this message.
+
+Progress cards and polls use redaction and the log warning without the appended
+notice. This is an exact-match guard, not a generic secret scanner; uploaded file
+contents are not inspected. No host text-redaction API is required.
+
+Stream control commands use only the group authorizer: `groupAllowFrom`, falling
+back to configured `allowFrom` identities. DM pairing approvals and an open-DM
+`allowFrom: ["*"]` never grant stream command authority. Configure stream command
+users explicitly in `groupAllowFrom` (an explicit group wildcard still applies).
+DM command behavior is unchanged.
+
+Plugin-rendered progress-card and poll text neutralises Zulip wildcard mentions
+(`all`, `everyone`, `stream`, `channel`, `topic`, including silent forms) by
+inserting a zero-width space after `@`. Ordinary agent replies are not altered.
+
 ## Local-file upload security
 
 Local uploads require host media roots or an explicit absolute allowlist:

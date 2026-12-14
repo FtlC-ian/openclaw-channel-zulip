@@ -1,11 +1,15 @@
 import { validateZulipResourceId } from "./resource-id.js";
 import { createHash } from "node:crypto";
+import type { OpenClawConfig } from "../sdk.js";
+import { createOutboundCredentialRedactor } from "./outbound-guard.js";
+
+type ZulipRequestInit = RequestInit & { credentialNotice?: boolean };
 
 export type ZulipClient = {
   baseUrl: string;
   authHeader: string;
   fetchImpl: typeof fetch;
-  request: <T>(path: string, init?: RequestInit) => Promise<T>;
+  request: <T>(path: string, init?: ZulipRequestInit) => Promise<T>;
   log?: ZulipRequestLogger;
 };
 
@@ -192,6 +196,7 @@ export function createZulipClient(params: {
   baseUrl: string;
   email: string;
   apiKey: string;
+  cfg?: OpenClawConfig;
   fetchImpl?: typeof fetch;
   log?: ZulipRequestLogger;
 }): ZulipClient {
@@ -205,9 +210,47 @@ export function createZulipClient(params: {
     throw new Error("Zulip email + apiKey are required");
   }
   const authHeader = Buffer.from(`${email}:${apiKey}`).toString("base64");
-  const fetchImpl = params.fetchImpl ?? fetch;
+  const transport = params.fetchImpl ?? fetch;
+  const apiPathPrefix = new URL(`${baseUrl}/api/v1`).pathname;
+  const fetchImpl: typeof fetch = async (input, rawInit) => {
+    const init = rawInit as ZulipRequestInit | undefined;
+    const path = new URL(input instanceof Request ? input.url : String(input)).pathname.slice(apiPathPrefix.length);
+    const { credentialNotice = true, ...requestInit } = init ?? {};
+    if ((path === "/messages" || /^\/messages\/\d+$/u.test(path) || path === "/submessage") &&
+      (init?.method === "POST" || init?.method === "PATCH") && init.body != null) {
+      const redact = await createOutboundCredentialRedactor(params.cfg ?? {}, apiKey);
+      const body = new URLSearchParams(String(init.body));
+      let changed = false;
+      const redactText = (text: string): string => {
+        const safe = redact(text);
+        if (safe !== text) changed = true;
+        return safe;
+      };
+      const redactJson = (value: unknown): unknown => {
+        if (typeof value === "string") return redactText(value);
+        if (Array.isArray(value)) return value.map(redactJson);
+        if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, redactJson(item)]));
+        return value;
+      };
+      for (const field of ["content", "topic", "widget_content"]) {
+        const value = body.get(field);
+        if (value === null) continue;
+        body.set(field, field === "widget_content" || (field === "content" && path === "/submessage")
+          ? JSON.stringify(redactJson(JSON.parse(value))) : redactText(value));
+      }
+      if (changed) {
+        console.warn("zulip: removed a credential from an outbound message");
+        const notice = "⚠️ A credential was removed from this message.";
+        if (credentialNotice && path !== "/submessage" && !body.get("content")?.includes(notice)) {
+          body.set("content", `${body.get("content") ?? ""}\n${notice}`);
+        }
+      }
+      requestInit.body = body.toString();
+    }
+    return transport(input, requestInit);
+  };
 
-  const request = async <T>(path: string, init?: RequestInit): Promise<T> => {
+  const request = async <T>(path: string, init?: ZulipRequestInit): Promise<T> => {
     const url = buildZulipApiUrl(baseUrl, path);
     const headers = prepareZulipRequestHeaders(init, authHeader);
     const res = await fetchImpl(url, { ...init, headers });
@@ -262,7 +305,7 @@ function isHarmlessReactionError(
 export async function zulipRequestWithRetry<T>(
   client: ZulipClient,
   path: string,
-  init?: RequestInit,
+  init?: ZulipRequestInit,
   options?: {
     maxRetries?: number;
     baseDelayMs?: number;
@@ -597,6 +640,7 @@ export async function sendZulipStreamMessage(
     content: string;
     widgetContent?: unknown;
     maxRetries?: number;
+    credentialNotice?: boolean;
   },
 ): Promise<{ id?: number }> {
   const body = new URLSearchParams({
@@ -617,6 +661,7 @@ export async function sendZulipStreamMessage(
     {
       method: "POST",
       body: body.toString(),
+      credentialNotice: params.credentialNotice,
     },
     { maxRetries: params.maxRetries },
   );
@@ -631,6 +676,7 @@ export async function sendZulipPrivateMessage(
     content: string;
     widgetContent?: unknown;
     maxRetries?: number;
+    credentialNotice?: boolean;
   },
 ): Promise<{ id?: number }> {
   const recipients = Array.isArray(params.to) ? params.to : [params.to];
@@ -648,6 +694,7 @@ export async function sendZulipPrivateMessage(
     {
       method: "POST",
       body: body.toString(),
+      credentialNotice: params.credentialNotice,
     },
     { maxRetries: params.maxRetries },
   );
@@ -942,6 +989,7 @@ export async function editZulipMessage(
   params: {
     messageId: string;
     content: string;
+    credentialNotice?: boolean;
   },
 ): Promise<void> {
   const body = new URLSearchParams({
@@ -950,6 +998,7 @@ export async function editZulipMessage(
   const payload = await client.request<ZulipApiResponse>(`/messages/${validateZulipResourceId(params.messageId, "messageId")}`, {
     method: "PATCH",
     body: body.toString(),
+    credentialNotice: params.credentialNotice,
   });
   assertSuccess(payload, "Zulip edit message failed");
 }

@@ -452,8 +452,8 @@ describe("sendMessageZulip media and presentation", () => {
           ] },
         }));
       expect(sendState.sendZulipStreamMessage.mock.calls.map(([, params]) => params)).toEqual([
-        ...(extraProse ? [{ stream: "general", topic: "dinner", content: "The kitchen closes at nine." }] : []),
-        { stream: "general", topic: "dinner", content: pollContent, widgetContent: undefined },
+        ...(extraProse ? [{ stream: "general", topic: "dinner", content: "The kitchen closes at nine.", credentialNotice: false }] : []),
+        { stream: "general", topic: "dinner", content: pollContent, widgetContent: undefined, credentialNotice: false },
       ]);
       expect(register).toHaveBeenCalledWith(expect.objectContaining({ sourceText: pollContent }));
     } finally { sendState.account.config = original; register.mockRestore(); }
@@ -502,7 +502,7 @@ describe("sendMessageZulip media and presentation", () => {
       if (widget === "poll") {
         expect(sends[0].content).toContain("Closing: 9pm");
         expect(sends[0].content).not.toMatch(/Question for you:|1\. Tacos|Reply with the number/);
-        expect(sends[1]).toEqual({ to: sends[0].to, content: "/poll Dinner?\n(1) Tacos\n(2) Pizza", widgetContent: undefined });
+        expect(sends[1]).toEqual({ to: sends[0].to, content: "/poll Dinner?\n(1) Tacos\n(2) Pizza", widgetContent: undefined, credentialNotice: false });
       } else {
         expect(sends[0].content).toContain(fallbackText);
         expect(sends[0].widgetContent).toEqual(widget === "zform" ? expect.objectContaining({ widget_type: "zform" }) : undefined);

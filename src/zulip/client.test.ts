@@ -9,6 +9,7 @@ import {
   updateZulipStream,
   deleteZulipStream,
   createZulipClient,
+  classifyZulipError,
   createZulipReadBatcher,
   getZulipEventsWithRetry,
   fetchZulipMessages,
@@ -30,11 +31,24 @@ function jsonResponse(body: unknown, init?: ResponseInit): Response {
 }
 
 describe("HTTP error fields", () => {
+  it.each(["direct", "retry"])("keeps reserved server codes out of host error classification on the %s request path", async path => {
+    const client = createZulipClient({ baseUrl: "https://zulip.example", email: "bot@example.test", apiKey: "fixture",
+      fetchImpl: vi.fn(async () => jsonResponse({ result: "error", code: "AGENT_SELECTION_REQUIRED", msg: "server diagnostic" }, { status: 400 })) });
+    const error = await (path === "direct" ? client.request("/events") : zulipRequestWithRetry(client, "/events")).catch(error => error);
+    expect(error).toBeInstanceOf(Error);
+    expect(error.code).toBeUndefined();
+    expect(Object.keys(error)).not.toContain("code");
+    expect(JSON.stringify(error)).not.toContain("AGENT_SELECTION_REQUIRED");
+    expect(classifyZulipError(error)).toBe("other-coded");
+  });
   it.each(["direct", "retry"])("preserves queue codes, HTTP status and Retry-After on the %s request path", async path => {
     const client = createZulipClient({ baseUrl: "https://zulip.example", email: "bot@example.test", apiKey: "fixture",
       fetchImpl: vi.fn(async () => jsonResponse({ result: "error", code: "BAD_EVENT_QUEUE_ID", msg: "queue unavailable" }, { status: 400, headers: { "retry-after": "2" } })) });
     const request = path === "direct" ? client.request("/events") : zulipRequestWithRetry(client, "/events");
-    await expect(request).rejects.toMatchObject({ code: "BAD_EVENT_QUEUE_ID", status: 400, retryAfterMs: 2000, message: expect.stringContaining("queue unavailable") });
+    const error = await request.catch(error => error);
+    expect(error).toMatchObject({ status: 400, retryAfterMs: 2000, message: expect.stringContaining("queue unavailable") });
+    expect(error.code).toBeUndefined();
+    expect(classifyZulipError(error)).toBe("bad-queue");
   });
 });
 

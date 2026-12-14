@@ -40,6 +40,7 @@ import { getZulipRuntime } from "../runtime.js";
 import { listZulipAccountIds, resolveZulipAccount, resolveZulipRuntimeAccount } from "./accounts.js";
 import {
   createZulipClient,
+  classifyZulipError,
   fetchZulipMe,
   fetchZulipStream,
   fetchZulipSubscriptions,
@@ -2610,7 +2611,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
                   record.id,
                   deserializeZulipDurableInboundMessage<ZulipMessage>(payload.message),
                   record.metadata,
-                  { replay: true, replayReceivedAt: payload.receivedAt, releaseSlot },
+                  { replay: true, replayReceivedAt: payload.receivedAt ?? record.receivedAt, releaseSlot },
                 );
               } finally {
                 releaseSlot();
@@ -2719,9 +2720,11 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
           if (message.reactionTriggerKey && reactionClaimed) {
             try {
               await finishReactionTriggerAdmission(reactionLedger!, bindingScope(client) + ":" + account.accountId, message.reactionTriggerKey);
-            } finally {
-              if (accepted.kind === "pending") schedulePendingDurableReplay(acceptedDurableId);
+            } catch (err) {
+              if (accepted.kind === "accepted" || accepted.kind === "pending") schedulePendingDurableReplay(acceptedDurableId);
+              throw err;
             }
+            if (accepted.kind === "pending") schedulePendingDurableReplay(acceptedDurableId);
           }
           if (
             accepted.kind === "pending" &&
@@ -2817,7 +2820,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
           record.id,
           deserializeZulipDurableInboundMessage<ZulipMessage>(payload.message),
           record.metadata,
-          { replay: true, replayReceivedAt: payload.receivedAt, releaseSlot },
+          { replay: true, replayReceivedAt: payload.receivedAt ?? record.receivedAt, releaseSlot },
         );
       } finally {
         releaseSlot();
@@ -3112,8 +3115,8 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
           break;
         }
         const errStr = String(err);
-        const code = (err as { code?: string })?.code;
-        if (code === "BAD_EVENT_QUEUE_ID" || (pollingRequest && !code && /bad[ _]event[ _]queue/i.test(errStr))) {
+        const classification = classifyZulipError(err);
+        if (classification === "bad-queue" || (pollingRequest && classification === "uncoded" && /bad[ _]event[ _]queue/i.test(errStr))) {
           await replaceQueue();
           resetPollBackoff();
           continue;

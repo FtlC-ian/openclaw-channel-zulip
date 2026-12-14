@@ -5947,7 +5947,12 @@ describe("reaction continuation ingress", () => {
       const runtime = { log: vi.fn((line: string) => {
         if (source === "batch" && !failed && line.includes("poll ok")) { failed = true; throw new Error("Bad event queue in logging backend"); }
       }), error: vi.fn(() => { controller.abort(); }), exit: vi.fn() };
-      if (source === "structured polling") getZulipEventsWithRetryMock.mockRejectedValueOnce(Object.assign(new Error("Bad event queue in upstream diagnostic"), { code: "OTHER_ERROR" }));
+      if (source === "structured polling") {
+        const actual = await vi.importActual<typeof import("./client.js")>("./client.js");
+        const client = actual.createZulipClient({ baseUrl: "https://zulip.example", email: "bot@example.test", apiKey: "fixture",
+          fetchImpl: vi.fn(async () => new Response(JSON.stringify({ result: "error", code: "OTHER_ERROR", msg: "Bad event queue in upstream diagnostic" }), { status: 400, headers: { "content-type": "application/json" } })) });
+        getZulipEventsWithRetryMock.mockImplementationOnce(() => client.request("/events"));
+      }
       else getZulipEventsWithRetryMock.mockResolvedValueOnce({ result: "success", events: [] });
       getZulipEventsWithRetryMock.mockImplementationOnce(async () => { controller.abort(); return { result: "success", events: [] }; });
       try {
@@ -5957,7 +5962,7 @@ describe("reaction continuation ingress", () => {
       } finally { controller.abort(); getZulipEventsWithRetryMock.mockReset().mockImplementation(poll); }
     });
 
-    const prepareApprovalReplay = async (ageMs = 0, eventAgeMs = ageMs) => {
+    const prepareApprovalReplay = async (ageMs = 0, eventAgeMs = ageMs, legacyReceipt = false) => {
       const fixture = await realIngressFixture();
       const approvalId = "9f832b3e-561c-47df-a95c-beb76511a55a";
       const sender = "user8@zlp.pubnerd.app";
@@ -5967,7 +5972,7 @@ describe("reaction continuation ingress", () => {
       state.core.channel.text.hasControlCommand.mockReturnValue(true);
       const message = { ...fixture.message(98511000), content: `/approve ${approvalId} allow-once` };
       const { fingerprintZulipDurableInboundIdentity } = await import("./durable-receive.js");
-      await fixture.raw.enqueue(fixture.id(message.id), { message, receivedAt: Date.now() - ageMs, identityFingerprint: fingerprintZulipDurableInboundIdentity(testDurableIdentity()) }, { receivedAt: Date.now() - eventAgeMs });
+      await fixture.raw.enqueue(fixture.id(message.id), { message, ...(!legacyReceipt ? { receivedAt: Date.now() - ageMs } : {}), identityFingerprint: fingerprintZulipDurableInboundIdentity(testDurableIdentity()) }, { receivedAt: Date.now() - eventAgeMs });
       return { ...fixture, approvalId };
     };
 
@@ -5997,8 +6002,9 @@ describe("reaction continuation ingress", () => {
       } finally { await fixture.dispose(); }
     });
 
-    it.each([false, true])("uses local receipt age for held approval expiry (old local receipt: %s)", async oldLocal => {
-      const fixture = await prepareApprovalReplay(oldLocal ? 24 * 60 * 60 * 1000 : 0, oldLocal ? 0 : 48 * 60 * 60 * 1000);
+    it.each(["recent", "old", "legacy"])("uses local receipt age for held approval expiry (%s receipt)", async receipt => {
+      const oldLocal = receipt !== "recent";
+      const fixture = await prepareApprovalReplay(oldLocal ? 24 * 60 * 60 * 1000 : 0, receipt === "legacy" ? 24 * 60 * 60 * 1000 : oldLocal ? 0 : 48 * 60 * 60 * 1000, receipt === "legacy");
       const { zulipApprovalReactions } = await import("./approval-reactions.js");
       const restore = vi.spyOn(zulipApprovalReactions, "restore").mockRejectedValueOnce(new Error("approval list unavailable"));
       const runtime = { log: vi.fn(), error: vi.fn(), exit: vi.fn() };
@@ -6743,7 +6749,7 @@ describe("reaction continuation ingress", () => {
       }
     }, 30000);
 
-    it("replays a pending reaction after admission finalization commits then rejects", async () => {
+    it.each(["pending", "accepted", "successful accepted"])("replays a %s reaction after admission finalization without duplicate dispatch", async admission => {
       vi.stubEnv("OPENCLAW_ALLOW_MULTI_GATEWAY", "");
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       state.autoAbort = false;
@@ -6756,7 +6762,7 @@ describe("reaction continuation ingress", () => {
       getZulipEventsWithRetryMock.mockImplementation(async (_client, params) => ({ result: "success", events: params.lastEventId < 3 ? [reaction] : [] }));
       const enqueue = fixture.raw.enqueue;
       let enqueueFailed = false;
-      fixture.raw.enqueue = async (...args: any[]) => {
+      if (admission === "pending") fixture.raw.enqueue = async (...args: any[]) => {
         const result = await enqueue(...args);
         if (!enqueueFailed) { enqueueFailed = true; throw new Error("enqueue committed then rejected"); }
         return result;
@@ -6770,7 +6776,7 @@ describe("reaction continuation ingress", () => {
           const result = await store.update(...args);
           if (!finalized && result && (await store.lookup(args[0]))?.pendingAdmissions?.length === 0) {
             finalized = true;
-            throw new Error("finalization committed then rejected");
+            if (admission !== "successful accepted") throw new Error("finalization committed then rejected");
           }
           return result;
         } };
@@ -6781,9 +6787,11 @@ describe("reaction continuation ingress", () => {
       try {
         await pumpUntil(() => finalized);
         await pumpUntil(async () => (await fixture.raw.listPending({ limit: "all" })).length === 0);
+        await vi.advanceTimersByTimeAsync(2000);
         expect(fixture.admissions).toHaveLength(1);
         expect(state.core.channel.inbound.dispatch).toHaveBeenCalledTimes(1);
-        expect(runtime.error).toHaveBeenCalledWith(expect.stringContaining("finalization committed then rejected"));
+        if (admission !== "successful accepted") expect(runtime.error).toHaveBeenCalledWith(expect.stringContaining("finalization committed then rejected"));
+        else expect(runtime.error).not.toHaveBeenCalledWith(expect.stringContaining("finalization committed then rejected"));
       } finally {
         controller.abort(); await running; await fixture.dispose(); state.client.request.mockReset();
       }

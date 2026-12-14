@@ -9,6 +9,19 @@ export type ZulipClient = {
   log?: ZulipRequestLogger;
 };
 
+const zulipErrorClassification = Symbol("zulipErrorClassification");
+type ZulipErrorClassification = "bad-queue" | "other-coded" | "uncoded";
+
+export function classifyZulipError(error: unknown): ZulipErrorClassification {
+  return (error as { [zulipErrorClassification]?: ZulipErrorClassification } | null)?.[zulipErrorClassification] ?? "uncoded";
+}
+
+function classifyApiError(error: Error, code: string | undefined): void {
+  Object.defineProperty(error, zulipErrorClassification, {
+    value: code === "BAD_EVENT_QUEUE_ID" ? "bad-queue" : code !== undefined ? "other-coded" : "uncoded",
+  });
+}
+
 export type ZulipRequestLogEvent = {
   path: string;
   method: string;
@@ -202,8 +215,8 @@ export function createZulipClient(params: {
       const { detail, code } = await readZulipErrorDetails(res);
       const error = new Error(
         `Zulip API ${res.status} ${res.statusText}: ${detail || "unknown error"}`,
-      ) as Error & { status?: number; retryAfterMs?: number; code?: string };
-      error.code = code;
+      ) as Error & { status?: number; retryAfterMs?: number };
+      classifyApiError(error, code);
       error.status = res.status;
       error.retryAfterMs = resolveRetryAfterMs(res);
       throw error;
@@ -297,8 +310,8 @@ export async function zulipRequestWithRetry<T>(
     const { detail, code } = await readZulipErrorDetails(res);
     const error = new Error(
       `Zulip API ${status} ${res.statusText}: ${detail || "unknown error"}`,
-    ) as Error & { status?: number; retryAfterMs?: number; code?: string };
-    error.code = code;
+    ) as Error & { status?: number; retryAfterMs?: number };
+    classifyApiError(error, code);
     error.status = status;
     error.retryAfterMs = retryAfterMs;
 

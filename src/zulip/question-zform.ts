@@ -240,7 +240,7 @@ function isPermanentAddedAnswerRejection(error: unknown): boolean {
     (details?.reason === "QUESTION_INVALID_ANSWER" || error.message.startsWith("invalid question.resolve params:"));
 }
 
-function pollPresentation(presentation: MessagePresentation | undefined, buttons: QuestionButton[]): { pollHeading: string; pollContext: string; pollOptions: string[] } {
+function pollPresentation(presentation: MessagePresentation | undefined, buttons: QuestionButton[], customInput: boolean): { pollHeading: string; pollContext: string; pollOptions: string[] } {
   const guidance = new Set([
     "Reply with the number or option text.",
     "Reply with the number, the option text, or your own answer.",
@@ -275,9 +275,13 @@ function pollPresentation(presentation: MessagePresentation | undefined, buttons
   });
   const prompt = prose.shift();
   const title = presentation?.title?.trim();
+  const heading = pollLine(title && prompt && pollLine(title) !== pollLine(prompt)
+    ? `${title}: ${prompt}` : prompt || title || "Choose an option");
+  const hint = " (tap one, or reply with your own answer)";
   return {
-    pollHeading: pollLine(title && prompt && pollLine(title) !== pollLine(prompt)
-      ? `${title}: ${prompt}` : prompt || title || "Choose an option"),
+    pollHeading: customInput && heading.length + hint.length <= MAX_TERMINAL_SUFFIX
+      ? `${heading}${hint}` : heading.length > MAX_TERMINAL_SUFFIX
+        ? `${heading.slice(0, MAX_TERMINAL_SUFFIX - 1)}…` : heading,
     pollContext: prose.join("\n\n"),
     pollOptions: optionText.map(pollOption),
   };
@@ -524,6 +528,13 @@ export class ZulipQuestionZformStore {
 
   constructor(private readonly maxBindings = MAX_BINDINGS) {}
 
+  hasOpenQuestion(params: { accountId: string; conversation: ZulipQuestionConversation }): boolean {
+    return [...this.bindings.values()].some(binding =>
+      binding.accountId === params.accountId.trim() &&
+      conversationsMatch(binding.conversation, params.conversation) &&
+      !binding.terminal && binding.expiresAt > Date.now());
+  }
+
   async restore(params: { cfg: OpenClawConfig; accountId: string; client: ZulipClient; hostVersion?: string }): Promise<void> {
     for (const { key, record } of await durableBindings.records(params.accountId, params.client)) {
       if (record.kind !== "question" || !record.id || !record.nonce || !record.conversation || !record.senderHash || !record.optionHashes || this.bindings.has(record.nonce)) continue;
@@ -585,7 +596,7 @@ export class ZulipQuestionZformStore {
     }
     const { buttons, customInput } = choices;
     const nonce = randomBytes(16).toString("base64url");
-    const poll = widget === "poll" ? pollPresentation(payload.presentation, buttons) : undefined;
+    const poll = widget === "poll" ? pollPresentation(payload.presentation, buttons, customInput) : undefined;
     return {
       ...(poll ? { pollContent: `/poll ${poll.pollHeading}\n${poll.pollOptions.join("\n")}`, pollContext: poll.pollContext, pollCustomInput: customInput } : {}),
       nonce,

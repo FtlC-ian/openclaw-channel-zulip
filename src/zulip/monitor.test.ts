@@ -1228,6 +1228,41 @@ describe("reaction continuation ingress", () => {
     expect(state.core.channel.inbound.dispatch).toHaveBeenCalledWith(expect.objectContaining({ ctxPayload: context }));
   });
 
+  it.each([
+    { widget: "poll", skippedAttachment: false }, { widget: "zform", skippedAttachment: false },
+    { widget: "poll", skippedAttachment: true }, { widget: "zform", skippedAttachment: true },
+  ] as const)("keeps typed $widget answers clean with always-on history and skippedAttachment=$skippedAttachment", async ({ widget, skippedAttachment }) => {
+    const { zulipQuestionZformStore: store } = await import("./question-zform.js");
+    store.clear();
+    const questionId = "ask_0123456789abcdef0123456789abcdef";
+    const preparation = store.prepare({
+      channelData: { askUser: { questionId, optionValues: ["Staging", "Production"] } },
+      presentation: { blocks: [{ type: "buttons", buttons: ["Staging", "Production"].map(optionValue => ({
+        label: optionValue, action: { type: "question", questionId, optionValue },
+      })) }] },
+    }, widget)!;
+    expect(store.register({ preparation, accountId: "default",
+      conversation: { kind: "stream", stream: "4", topic: "zulip-plugin-pr" },
+      authorizedSenderId: "user8@zlp.pubnerd.app", sourceMessageId: "9120000",
+      sourceText: "Which environment?", client: state.client })).toBe(true);
+    try {
+      state.account.config.topicHistory = { mode: "always" };
+      const inbound = { ...makeChannelMessage((widget === "poll" ? 9120003 : 9120004) + (skippedAttachment ? 2 : 0)), content: "Bbq" };
+      if (skippedAttachment) {
+        state.extractedUploadUrls = ["https://zlp.pubnerd.app/user_uploads/unavailable.bin"];
+        downloadZulipUploadMock.mockRejectedValueOnce(new Error("Download failed"));
+      }
+      fetchZulipMessagesMock.mockResolvedValue([{ ...inbound, id: "9119999", content: "<p>Earlier discussion</p>", timestamp: Math.floor(Date.now() / 1000) - 10 }]);
+      state.pollResponses = [{ result: "success", events: [{ id: 1, type: "message", message: inbound }] }];
+      await runMonitorOnce();
+      const context = state.core.channel.inbound.buildContext.mock.results[0].value;
+      expect(context.BodyForAgent).toBe("Bbq");
+      expect(context.CommandBody).toBe("Bbq");
+      expect(fetchZulipMessagesMock).not.toHaveBeenCalled();
+      expect(state.core.channel.inbound.dispatch).toHaveBeenCalledWith(expect.objectContaining({ ctxPayload: context }));
+    } finally { store.clear(); }
+  });
+
   it.each(["off", "dm", "timeout", "error", "prior", "fresh"])("continues dispatch with topic-history condition %s", async condition => {
     state.account.config.topicHistory = { mode: condition === "off" ? "off" : condition === "prior" || condition === "fresh" ? "on-demand" : "always", timeoutMs: 5 };
     Object.assign(state.core.channel.session, { readSessionUpdatedAt: vi.fn(() => condition === "fresh" ? undefined : 123) });
@@ -3027,7 +3062,7 @@ describe("reaction continuation ingress", () => {
           expect(new URLSearchParams(messages[0][1]!.body).get("content")).toBe("Choose carefully: production is live.");
           expect(new URLSearchParams(messages[0][1]!.body).has("widget_content")).toBe(false);
           expect(body.has("widget_content")).toBe(false);
-          expect(body.get("content")).toBe("/poll Where should this deploy?\n(1) Staging\n(2) Production");
+          expect(body.get("content")).toBe(`/poll Where should this deploy?${form === "poll-added" ? " (tap one, or reply with your own answer)" : ""}\n(1) Staging\n(2) Production`);
         }
         const content = form === "native" ? widget.extra_data.choices[1].reply : '<ol start="2"><li>Production</li></ol>';
 

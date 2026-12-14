@@ -434,7 +434,7 @@ describe("sendMessageZulip media and presentation", () => {
     sendState.account.config = { ...original, questions: { widget: "poll" } };
     const register = vi.spyOn(zulipQuestionZformStore, "register").mockReturnValue(true);
     const questionId = "ask_0123456789abcdef0123456789abcdef";
-    const pollContent = `/poll ${title ? "Dinner tonight: " : ""}Ian, what would you like for dinner?\n(1) Tacos: With salsa\n(2) Pizza`;
+    const pollContent = `/poll ${title ? "Dinner tonight: " : ""}Ian, what would you like for dinner? (tap one, or reply with your own answer)\n(1) Tacos: With salsa\n(2) Pizza`;
     try {
       await runWithZulipQuestionDeliveryContext({ authorizedSenderId: "alice@example.test",
         conversation: { kind: "stream", stream: "4", topic: "dinner" } }, () =>

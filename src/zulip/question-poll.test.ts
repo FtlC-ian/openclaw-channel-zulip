@@ -79,6 +79,29 @@ async function answer(vote = event(), accountId = "default") {
 }
 
 describe("native poll question bindings", () => {
+  it.each([false, true])("hints at custom replies only when permitted: %s", customInput => {
+    const input = payload();
+    if (customInput) allowCustomInput(input);
+    expect(store.prepare(input, "poll")!.pollContent!.split("\n")[0]).toBe(
+      `/poll Where now?${customInput ? " (tap one, or reply with your own answer)" : ""}`);
+  });
+
+  it.each([471, 472, 600])("keeps the custom hint only when the complete heading fits: %s", length => {
+    const input = allowCustomInput(payload());
+    input.presentation.title = "x".repeat(length);
+    const heading = store.prepare(input, "poll")!.pollContent!.split("\n")[0]!.slice(6);
+    const hint = " (tap one, or reply with your own answer)";
+    expect(heading).toBe(length + hint.length <= 512 ? `${input.presentation.title}${hint}` :
+      length > 512 ? `${"x".repeat(511)}…` : input.presentation.title);
+    expect(heading.length).toBeLessThanOrEqual(512);
+  });
+
+  it.each(["Answered", "Answered: BBQ by Alice"])("preserves the SDK terminal status without inventing answer details: %s", async status => {
+    register();
+    await gateway.registerChannelDelivery.mock.calls[0][0].finalize(status);
+    await vi.waitFor(() => expect(edits).toEqual([{ type: "question", question: status }]));
+  });
+
   it.each(["Staging", "1", "Staging: quick and cheap", "(1) Staging: quick and cheap"])("shows option descriptions while resolving canonical typed reply %s", async text => {
     const input = payload();
     input.presentation.blocks.unshift({ type: "text", text: "- Staging: quick and cheap\n- Production\n\nReply with the number or option text." });

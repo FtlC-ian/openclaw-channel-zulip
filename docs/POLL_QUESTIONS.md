@@ -1,5 +1,83 @@
 # Phase 1 native poll questions
 
+## Clean typed answers and mobile hint (#168)
+
+Structural constraints: the monitor owns context enrichment; Gateway/core owns
+plain-text answer claims and settlement. The plugin must not claim arbitrary
+custom text itself, infer success from inbound text, or import private core state.
+Poll and zform share the same account/conversation binding store. Authorization,
+control interception, media delivery, and zform rendering/lifecycle are unchanged.
+
+- Before history lookup, the monitor checks for a nonterminal, unexpired local
+  question binding in the same account/conversation. While one exists, it skips
+  history lookup and explicitly sets the agent-facing body to the user's text,
+  without attachment-skip notes. The envelope still carries transport metadata
+  and attachment diagnostics; raw/command text and media remain unchanged.
+  The check deliberately covers the conversation, not just the bound sender:
+  core remains the authority on whether this incoming user can answer.
+  Without an open binding, normal history enrichment remains unchanged.
+- Poll headings use the structured same-question `intent: "custom-input"`
+  eligibility used for Add option, never prose guidance. Eligible headings append
+  ` (tap one, or reply with your own answer)` only if the entire normalized
+  heading plus hint fits 512 UTF-16 units. Otherwise the hint is omitted; a
+  heading itself longer than 512 units is capped with an ellipsis. Zform gets no
+  hint or heading change.
+- Core-finalized poll headings preserve the supplied status string. A full
+  `Answered: BBQ by Alice` status is retained, but `Answered` is not expanded by
+  guessing from a previously received message. Both pinned 2026.9.6 and installed
+  core expose only `finalize(statusLine: string)` in the public
+  `plugin-sdk/question-gateway-runtime` contract. Neither exposes a pending-state
+  reader or a terminal answer/answerer reader. Consequently a custom typed
+  answer settled by core still displays `Answered`; enriching it requires an
+  upstream SDK change. Restart-lost polls, expired bindings, and non-widget
+  questions cannot be detected by this local binding signal.
+
+### Read-only installed-core evidence
+
+Paths below are relative to `/opt/homebrew/lib/node_modules/openclaw/dist`;
+bundles are minified, so several functions share a physical line.
+
+| Source | Observation |
+| --- | --- |
+| `attempt-CFO0f1xO.mjs:31` | `claimEmbeddedPendingUserInputAnswer` forwards its prompt text as `text` to `claimPendingAgentQuestionAnswer`; image-bearing inputs and disallowed/non-user claims are excluded. |
+| `gateway-question-DkyPO7Kh.mjs:11` | The shared claim builds user-input answers from `e.text`, then calls `question.resolve` with `resolvedBy: plain-text`. |
+| `acp-channel-question-input-B0q5490A.mjs:3` | Bound ACP question claims use `ctx.agentText.trim()` and exclude inline images/inbound media. |
+| `dispatch-acp-De6pkycA.mjs:24` | ACP dispatch passes `ctx.agentText.trim()` to `claimPreparedPendingAgentQuestionAnswer`; inline/extracted images and inbound media-understanding inputs exclude the claim. |
+| `agent-runner-run-DoNSIXeS.mjs:144` | The ordinary reply question-input path excludes `images` and `media` before claiming. |
+| `prompt-image-input-CcI896nK.mjs:3` | Embedded image detection includes supplied images, image order and persisted/current image media facts. This is specifically an image guard, not a blanket exclusion for every non-image attachment. |
+| `question-channel-runtime-CC_cWnzR.mjs:3` | Terminal formatter maps only declared option values to labels, drops unmatched custom values, returns bare `Answered` when none match, and passes only that string to the finalizer; no answerer is included. |
+
+### Verification / test-value ledger
+
+Baseline: main HEAD `5d3f69edc67146bf5f163b02ad6cf40792f3017a` (#163/#164 merged).
+New tests with unchanged production: **7 failed, 4 passed, 426 skipped**
+(`$TMPDIR/zulip168-red.log`). The four poll/zform clean-body cases received
+`Bbq\n\nUntrusted quoted Zulip topic history...` instead of `Bbq`; custom hint
+and exact-fit heading cases lacked the hint; oversized heading was uncapped.
+The fixed-choice, no-room and two terminal-string cases already passed. Part 3
+has no fail-before behavior change: preserving the supplied string is the
+supported fallback, not a fabricated fix for missing SDK data.
+
+Final verification: **42 Vitest files / 1,345 tests passed**, **15 script tests
+passed**, `npm run build` passed (TypeScript, manifest check and 36 public SDK
+source/built specifiers against 2026.9.6), and `git diff --check` passed. Logs:
+`$TMPDIR/zulip168-full.log` and `$TMPDIR/zulip168-build.log`. Dependencies were a
+`cp -cR` copy from the #164 worktree; no install was performed.
+
+| Contract / credible regression | Primary owner and overlap disposition |
+| --- | --- |
+| Poll and zform typed text must not acquire history or skipped-attachment notes | Monitor public inbound → buildContext → dispatch; four cases cover both widgets with/without failed attachment download. Existing no-open-question always/on-demand tests independently retain ordinary enrichment. No helper-only claims. |
+| Custom hint uses structured eligibility, normalization and whole-heading cap | Store preparation wire output owns fixed/custom, exact 512-unit fit, one-unit overflow and oversized prompt. Existing send/monitor transport assertions updated to expected hint only where eligible, preserving their independent transport/access coverage. |
+| Finalizer must retain available status without inventing typed value/answerer | Registered SDK callback → actual outbound poll edit, with bare and detailed status. Mocked callback proves plugin handling only, not core delivery; installed source evidence establishes the missing SDK information. |
+
+`hasOpenQuestion` has a production caller in the monitor; it is not an exported
+test seam. Existing store exports and finalizer signature stay compatible.
+Searches of production/tests/docs found no other poll-heading builders requiring
+changes. No core files, queue/broker code, dependencies or private SDK consumers
+were changed. Live mobile rendering remains unverified. The requested
+`test-value-audit` skill was not available in the skill search; this ledger records
+the contract ownership, regression evidence and proof gaps explicitly.
+
 ## Add-option answers and displayed-text replies (#149 / #162 / #164)
 
 Structural constraints: poll bindings remain memory-only; new options cannot mutate

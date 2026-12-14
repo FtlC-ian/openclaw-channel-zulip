@@ -41,7 +41,7 @@ type ZulipQuestionBinding = {
   expiresAt: number;
   terminal: boolean;
   resolving: boolean;
-  poll?: { client: ZulipClient; displayOptions: string[]; addedOptions: Map<string, string>; logWarn?: (message: string) => void; expired?: boolean; editQueue?: Promise<void> };
+  poll?: { client: ZulipClient; displayOptions: string[]; customInput: boolean; addedOptions: Map<string, string>; logWarn?: (message: string) => void; expired?: boolean; editQueue?: Promise<void> };
   restored?: boolean;
   durable?: DurableRecord;
   durableReady?: Promise<void>;
@@ -56,6 +56,7 @@ type QuestionButton = {
 export type ZulipQuestionZformPreparation = {
   pollContent?: string;
   pollContext?: string;
+  pollCustomInput?: boolean;
   nonce: string;
   questionId: string;
   optionValues: string[];
@@ -173,21 +174,20 @@ function readQuestionButtons(params: {
   presentation?: MessagePresentation;
   questionId: string;
   optionValues: readonly string[];
-}): QuestionButton[] | undefined {
+}): { buttons: QuestionButton[]; customInput: boolean } | undefined {
   const buttonBlocks = params.presentation?.blocks.filter((block) => block.type === "buttons") ?? [];
   if (buttonBlocks.length !== 1) {
     return undefined;
   }
   const buttons = new Map<string, QuestionButton>();
+  let customInput = false;
   for (const button of buttonBlocks[0]?.buttons ?? []) {
     const action = button.action;
     if (action?.type !== "question" || action.questionId !== params.questionId) {
       return undefined;
     }
     if ("intent" in action) {
-      // ask_user keeps its free-form "Other" path in readable text. The zform
-      // represents only the complete canonical fixed-choice set, and ordinary
-      // text replies continue through the existing Gateway/harness path.
+      customInput ||= action.intent === "custom-input";
       continue;
     }
     const optionIndex = params.optionValues.findIndex(
@@ -206,7 +206,7 @@ function readQuestionButtons(params: {
   if (buttons.size !== params.optionValues.length) {
     return undefined;
   }
-  return params.optionValues.map((optionValue) => buttons.get(optionValue.trim().toLowerCase())!);
+  return { buttons: params.optionValues.map((optionValue) => buttons.get(optionValue.trim().toLowerCase())!), customInput };
 }
 
 function resolveHeading(presentation: MessagePresentation | undefined): string {
@@ -222,11 +222,22 @@ function pollLine(value: string): string {
 }
 
 function pollAnswerHeading(value: string, sender: string): string {
-  const plain = (text: string) => pollLine(text).replace(/[\\`*_~\[\]<>#!|@]/gu, "");
-  const suffix = ` by ${plain(sender).slice(0, 100)}`;
-  const answer = plain(value);
+  // Zulip inserts poll question updates as text, not as Markdown or HTML.
+  const suffix = ` by ${pollLine(sender).slice(0, 100)}`;
+  const answer = pollLine(value);
   const limit = MAX_TERMINAL_SUFFIX - "Answered: ".length - suffix.length;
   return `Answered: ${answer.length > limit ? `${answer.slice(0, limit - 1)}…` : answer}${suffix}`;
+}
+
+function isPermanentAddedAnswerRejection(error: unknown): boolean {
+  if (!(error instanceof Error) || error.name !== "GatewayClientRequestError") return false;
+  const { gatewayCode, details, retryable } = error as Error & {
+    gatewayCode?: string;
+    details?: { reason?: string };
+    retryable?: boolean;
+  };
+  return gatewayCode === "INVALID_REQUEST" && !retryable &&
+    (details?.reason === "QUESTION_INVALID_ANSWER" || error.message.startsWith("invalid question.resolve params:"));
 }
 
 function pollPresentation(presentation: MessagePresentation | undefined, buttons: QuestionButton[]): { pollHeading: string; pollContext: string; pollOptions: string[] } {
@@ -396,19 +407,36 @@ function parseFallbackSelection(params: {
 function resolveFallbackOption(
   binding: ZulipQuestionBinding,
   selection: FallbackSelection,
-): { kind: "match"; optionValue: string } | { kind: "invalid" } | { kind: "none" } {
+): { kind: "match"; optionValue: string } | { kind: "invalid" } | { kind: "none" } | { kind: "ambiguous"; allowText: boolean } {
   if (selection.kind === "invalid") {
     return { kind: "invalid" };
+  }
+  if (binding.poll) {
+    const { optionValues, poll } = binding;
+    const normalized = selection.optionText?.trim().toLowerCase();
+    const displayPrefix = selection.kind === "text" ? normalized?.match(/^\((\d+)\)\s+(.+)$/u) : undefined;
+    const index = displayPrefix ? Number(displayPrefix[1]) - 1 : selection.kind === "index" ? selection.optionIndex : undefined;
+    const text = displayPrefix ? displayPrefix[2] : normalized;
+    const isCanonical = (value: string) => value.trim().toLowerCase() === text;
+    const matches = (value: string, i: number) => isCanonical(value) || poll.displayOptions[i]?.toLowerCase() === text;
+    if (index !== undefined) {
+      const value = optionValues[index];
+      if (value && (!text || matches(value, index))) return { kind: "match", optionValue: value };
+      return { kind: !value || displayPrefix || optionValues.some(matches) ? "invalid" : "none" };
+    }
+    const candidates = optionValues.filter(matches);
+    if (candidates.length > 1) {
+      // Core canonicalizes plain-text answers too. A collision with a canonical
+      // label must be rephrased or numbered rather than handed to that parser.
+      return { kind: "ambiguous", allowText: poll.customInput && !candidates.some(isCanonical) };
+    }
+    return candidates.length === 1 ? { kind: "match", optionValue: candidates[0]! } : { kind: "none" };
   }
   if (selection.kind === "text") {
     const optionValue = binding.optionValues.find(
       (value) => value.trim().toLowerCase() === (binding.restored ? bindingHash(selection.optionText.trim().toLowerCase()) : selection.optionText.trim().toLowerCase()),
     );
-    if (optionValue) return { kind: "match", optionValue };
-    const displayed = binding.poll?.displayOptions.flatMap((value, index) =>
-      [value, `(${index + 1}) ${value}`].some(text => text.toLowerCase() === selection.optionText.trim().toLowerCase()) ? [index] : []) ?? [];
-    if (displayed.length > 1) return { kind: "invalid" };
-    return displayed.length === 1 ? { kind: "match", optionValue: binding.optionValues[displayed[0]!]! } : { kind: "none" };
+    return optionValue ? { kind: "match", optionValue } : { kind: "none" };
   }
   const optionValue = binding.optionValues[selection.optionIndex];
   if (!optionValue) {
@@ -521,18 +549,19 @@ export class ZulipQuestionZformStore {
     if (!binding) {
       return undefined;
     }
-    const buttons = readQuestionButtons({
+    const choices = readQuestionButtons({
       presentation: payload.presentation,
       questionId: binding.questionId,
       optionValues: binding.optionValues,
     });
-    if (!buttons) {
+    if (!choices) {
       return undefined;
     }
+    const { buttons, customInput } = choices;
     const nonce = randomBytes(16).toString("base64url");
     const poll = widget === "poll" ? pollPresentation(payload.presentation, buttons) : undefined;
     return {
-      ...(poll ? { pollContent: `/poll ${poll.pollHeading}\n${poll.pollOptions.join("\n")}`, pollContext: poll.pollContext } : {}),
+      ...(poll ? { pollContent: `/poll ${poll.pollHeading}\n${poll.pollOptions.join("\n")}`, pollContext: poll.pollContext, pollCustomInput: customInput } : {}),
       nonce,
       questionId: binding.questionId,
       optionValues: binding.optionValues,
@@ -598,7 +627,7 @@ export class ZulipQuestionZformStore {
       terminal: false,
       resolving: false,
       restored: Boolean(params.restoredRecord),
-      ...(params.preparation.pollContent ? { poll: { client: params.client, logWarn: params.logWarn,
+      ...(params.preparation.pollContent ? { poll: { client: params.client, logWarn: params.logWarn, customInput: params.preparation.pollCustomInput === true,
         displayOptions: params.preparation.pollContent.split("\n").slice(1).map(line => line.replace(/^\([1-4]\) /u, "")), addedOptions: new Map<string, string>() } } : {}),
     };
     this.bindings.set(binding.nonce, binding);
@@ -676,9 +705,10 @@ export class ZulipQuestionZformStore {
       return true;
     }
     const selection = parseFallbackSelection(message);
-    return Boolean(selection && this.fallbackBindings(message).some((binding) =>
-      resolveFallbackOption(binding, selection).kind !== "none",
-    ));
+    return Boolean(selection && this.fallbackBindings(message).some(binding => {
+      const resolution = resolveFallbackOption(binding, selection);
+      return resolution.kind !== "none" && !(resolution.kind === "ambiguous" && resolution.allowText);
+    }));
   }
 
   async readVote(params: { event: ZulipEvent; accountId: string; client: ZulipClient; botUserId: string; abortSignal?: AbortSignal }): Promise<ZulipMessage | undefined> {
@@ -689,20 +719,21 @@ export class ZulipQuestionZformStore {
     const binding = [...this.bindings.values()].find(candidate => candidate.poll &&
       candidate.accountId === params.accountId && candidate.sourceMessageId === String(event.message_id) &&
       bindingScope(candidate.poll.client) === bindingScope(params.client));
-    if (!binding || binding.terminal || binding.resolving || binding.expiresAt <= Date.now()) return;
+    const poll = binding?.poll;
+    if (!binding || !poll || binding.terminal || binding.resolving || binding.expiresAt <= Date.now()) return;
     let data: unknown;
     try { data = JSON.parse(event.content ?? ""); } catch { return; }
     if (!data || typeof data !== "object" || Array.isArray(data)) return;
     const vote = data as { type?: unknown; key?: unknown; vote?: unknown; idx?: unknown; option?: unknown };
     const isAdded = vote.type === "new_option";
     if (isAdded) {
-      if (!Number.isSafeInteger(vote.idx) || (vote.idx as number) < 0 || typeof vote.option !== "string" ||
+      if (!poll.customInput || !Number.isSafeInteger(vote.idx) || (vote.idx as number) < 0 || typeof vote.option !== "string" ||
           !pollLine(vote.option) || vote.option.length > MAX_ADDED_OPTION_LENGTH) return;
     } else if (vote.type !== "vote" || vote.vote !== 1 || typeof vote.key !== "string") return;
     const match = typeof vote.key === "string" ? /^canned,([0-3])$/u.exec(vote.key) : null;
     const addedKey = isAdded ? `${event.sender_id},${vote.idx}` : vote.key as string;
     if (!isAdded && !(match && binding.optionValues[Number(match[1])]) &&
-        !(addedKey.startsWith(`${event.sender_id},`) && binding.poll!.addedOptions.has(addedKey))) return;
+        !(poll.customInput && addedKey.startsWith(`${event.sender_id},`) && poll.addedOptions.has(addedKey))) return;
     try {
       return await boundedPollOperation(params.abortSignal, async signal => {
         const user = await fetchZulipUser(params.client, String(event.sender_id), { signal });
@@ -725,8 +756,8 @@ export class ZulipQuestionZformStore {
         if (!conversation || !conversationsMatch(binding.conversation, conversation)) return;
         if (binding.terminal || binding.resolving || binding.expiresAt <= Date.now()) return;
         if (isAdded) {
-          if (!binding.poll!.addedOptions.has(addedKey) && binding.poll!.addedOptions.size < MAX_ADDED_OPTIONS)
-            binding.poll!.addedOptions.set(addedKey, (vote.option as string).trim());
+          if (!poll.addedOptions.has(addedKey) && poll.addedOptions.size < MAX_ADDED_OPTIONS)
+            poll.addedOptions.set(addedKey, (vote.option as string).trim());
           return;
         }
         return { ...message, sender_id: user.id, sender_email: user.email,
@@ -774,11 +805,11 @@ export class ZulipQuestionZformStore {
       (!binding.poll.expired && (binding.terminal || binding.expiresAt > Date.now())));
   }
 
-  private expireBinding(binding: ZulipQuestionBinding): void {
+  private expireBinding(binding: ZulipQuestionBinding, editHeading = true): void {
     if (binding.terminal) return;
     if (binding.poll) binding.poll.expired = true;
     this.markTerminal(binding);
-    void this.updatePoll(binding, "Expired: reply in text to answer");
+    if (editHeading) void this.updatePoll(binding, "Expired: reply in text to answer");
   }
 
   private failedSettlement(binding: ZulipQuestionBinding): void {
@@ -826,8 +857,9 @@ export class ZulipQuestionZformStore {
     ) {
       return { recognized: true, status: "rejected", feedback: "That question control is not valid here." };
     }
+    const poll = binding.poll;
     const optionValue = parsed.addedKey
-      ? params.questionVote && binding.poll?.addedOptions.get(parsed.addedKey)
+      ? params.questionVote && poll?.customInput && poll.addedOptions.get(parsed.addedKey)
       : binding.optionValues[parsed.optionIndex!];
     if (!optionValue) {
       return { recognized: true, status: "rejected", feedback: "That question option is invalid." };
@@ -858,6 +890,12 @@ export class ZulipQuestionZformStore {
       void this.updatePoll(binding, pollAnswerHeading(optionValue, params.message.senderName || params.message.senderId));
       return { recognized: true, status: "answered", optionValue: result.optionValue };
     } catch (error) {
+      if (poll && parsed.addedKey && isPermanentAddedAnswerRejection(error)) {
+        binding.resolving = false;
+        if (binding.expiresAt <= Date.now()) this.expireBinding(binding, false);
+        poll.logWarn?.(`zulip: Gateway rejected an added answer for poll ${binding.sourceMessageId}`);
+        return { recognized: true, status: "rejected", feedback: "That question answer was not accepted." };
+      }
       this.failedSettlement(binding);
       params.logDebug?.(`zulip: ask_user option resolution failed: ${String(error)}`);
       if (binding.poll && params.questionVote) throw error;
@@ -904,7 +942,10 @@ export class ZulipQuestionZformStore {
     if (activeMatches.length === 0) {
       const terminalMatches = identityBindings
         .filter((binding) => binding.terminal || binding.expiresAt <= now)
-        .filter((binding) => resolveFallbackOption(binding, selection).kind !== "none");
+        .filter(binding => {
+          const resolution = resolveFallbackOption(binding, selection);
+          return resolution.kind !== "none" && !(resolution.kind === "ambiguous" && resolution.allowText);
+        });
       if (terminalMatches.length > 0) {
         for (const binding of terminalMatches) {
           if (!binding.terminal) {
@@ -917,6 +958,15 @@ export class ZulipQuestionZformStore {
     }
 
     const { binding, resolution } = activeMatches[0]!;
+    if (resolution.kind === "ambiguous") {
+      return resolution.allowText ? { recognized: false } : {
+        recognized: true,
+        status: "rejected",
+        feedback: binding.poll?.customInput
+          ? "That question answer is ambiguous. Use a numbered choice or rephrase your own answer."
+          : "That question answer is ambiguous. Please use a numbered choice.",
+      };
+    }
     if (binding.resolving) {
       return {
         recognized: true,
@@ -992,6 +1042,10 @@ export class ZulipQuestionZformStore {
   }
 
   private deleteBinding(binding: ZulipQuestionBinding): void {
+    if (binding.poll) {
+      binding.terminal = true;
+      binding.poll.addedOptions.clear();
+    }
     if (binding.cleanupTimer) {
       clearTimeout(binding.cleanupTimer);
       binding.cleanupTimer = undefined;
@@ -1007,6 +1061,7 @@ export class ZulipQuestionZformStore {
     }
     binding.terminal = true;
     binding.resolving = false;
+    binding.poll?.addedOptions.clear();
     binding.expiresAt = Date.now() + TERMINAL_TTL_MS;
     if (binding.cleanupTimer) {
       clearTimeout(binding.cleanupTimer);

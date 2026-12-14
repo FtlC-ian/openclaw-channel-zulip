@@ -12,10 +12,10 @@ vi.mock("openclaw/plugin-sdk/question-gateway-runtime", () => ({ questionGateway
 const questionId = "ask_0123456789abcdef0123456789abcdef";
 const values = ["Staging", "Production"];
 const conversation = { kind: "stream" as const, stream: "4", topic: "deploys" };
-const payload = (labels = values) => ({ channelData: { askUser: { questionId, optionValues: values } },
+const payload = (labels = values, optionValues = values) => ({ channelData: { askUser: { questionId, optionValues } },
   presentation: { title: "Where\n now?", blocks: [{ type: "buttons" as const,
     buttons: [1, 0].map(index => ({ label: labels[index],
-      action: { type: "question" as const, questionId, optionValue: values[index] } })),
+      action: { type: "question" as const, questionId, optionValue: optionValues[index] } })),
   }] as MessagePresentation["blocks"] } });
 
 let store: ZulipQuestionZformStore;
@@ -57,8 +57,14 @@ beforeEach(() => {
 });
 afterEach(() => { store.clear(); vi.useRealTimers(); vi.restoreAllMocks(); });
 
-function register() {
-  const preparation = store.prepare(payload(), "poll")!;
+function allowCustomInput(input: ReturnType<typeof payload>) {
+  const block = input.presentation.blocks.find(block => block.type === "buttons")!;
+  block.buttons.push({ label: "Other…", action: { type: "question", questionId, intent: "custom-input" } });
+  return input;
+}
+
+function register(input = allowCustomInput(payload())) {
+  const preparation = store.prepare(input, "poll")!;
   expect(store.register({ preparation, accountId: "default", conversation, authorizedSenderId: "alice@example.test",
     sourceMessageId: "9001", sourceText: preparation.pollContent!, client, logWarn: log })).toBe(true);
   return preparation;
@@ -87,6 +93,34 @@ describe("native poll question bindings", () => {
 
   const added = (option = "BBQ", sender_id = 8, idx = 1) => event({ sender_id, content: JSON.stringify({ type: "new_option", idx, option }) });
   const addedVote = (sender_id = 8, key = "8,1") => event({ sender_id, content: JSON.stringify({ type: "vote", key, vote: 1 }) });
+
+  it.each([false, true])("disambiguates cross-form collisions with Other=%s", async customInput => {
+    const options = ["Staging", "Staging: quick"];
+    const input = payload(options, options);
+    if (customInput) allowCustomInput(input);
+    input.presentation.blocks.unshift({ type: "text", text: "- Staging: quick\n- Staging: quick\n\nReply with the number or option text." });
+    register(input);
+    const reply = (text: string) => store.intercept({ cfg: {}, message: { accountId: "default", conversation, senderId: identity.email, text } });
+    expect(await reply("sTaGiNg: QuIcK")).toMatchObject({ status: "rejected" });
+    expect(gateway.resolveOption).not.toHaveBeenCalled();
+    expect(await reply("(1) Staging: quick")).toMatchObject({ status: "answered", optionValue: "Staging" });
+  });
+
+  it("routes display-only ambiguity as ordinary text when Other is offered", async () => {
+    register(allowCustomInput(payload(["Same", "Same"])));
+    const message = { accountId: "default", conversation, senderId: identity.email, text: "Same" };
+    expect(store.recognizes(message)).toBe(false);
+    expect(await store.intercept({ cfg: {}, message })).toEqual({ recognized: false });
+    expect(gateway.resolveOption).not.toHaveBeenCalled();
+  });
+
+  it("resolves numbered poll replies only at the specified index", async () => {
+    const options = ["Staging", "(1) Staging"];
+    register(payload(options, options));
+    const reply = (text: string) => store.intercept({ cfg: {}, message: { accountId: "default", conversation, senderId: identity.email, text } });
+    expect(await reply("(2) Staging")).not.toMatchObject({ status: "answered" });
+    expect(await reply("(1) Staging")).toMatchObject({ status: "answered", optionValue: "Staging" });
+  });
 
   it("requires the displayed prefix to disambiguate identical presentation labels", async () => {
     const preparation = store.prepare(payload(["Same", "Same"]), "poll")!;
@@ -207,13 +241,52 @@ describe("native poll question bindings", () => {
     expect(await answer(addedVote())).toMatchObject({ status: "answered", optionValue: "BBQ" });
   });
 
-  it("preserves trimmed answer text but bounds and neutralizes its heading", async () => {
+  it("preserves trimmed answer text and bounds the literal added-answer heading", async () => {
     register();
     const text = `**BBQ**\n[link](https://example.test) ${"x".repeat(1000)}`;
     await answer(added(`  ${text}  `));
     expect(await answer(addedVote())).toMatchObject({ optionValue: text });
     expect(edits[0].question.length).toBeLessThanOrEqual(512);
-    expect(edits[0].question).not.toMatch(/[\n*\[\]]/u);
+    expect(edits[0].question).toMatch(/^Answered: \*\*BBQ\*\* \[link\]\(https:\/\/example\.test\)/u);
+    expect(edits[0].question).not.toContain("\n");
+  });
+
+  it.each(["vote", "typed"])("preserves a canned heading after a %s answer", async via => {
+    const options = ["Staging", "Release_#1*"];
+    register(payload(options, options));
+    if (via === "vote") await answer();
+    else await store.intercept({ cfg: {}, message: { accountId: "default", conversation,
+      senderId: identity.email, senderName: "Alice", text: "2" } });
+    expect(edits[0].question).toBe("Answered: Release_#1* by Alice");
+  });
+
+  it.each(["added", "canned", "typed", "expiry", "external answer", "external expiry", "cancel", "already terminal", "denied", "clear"])(
+    "releases recorded text on %s", async transition => {
+      vi.useFakeTimers();
+      const { nonce } = register();
+      await answer(added());
+      // Terminal votes are already inert on the public API; inspect the retained map itself.
+      const entries = store["bindings"].get(nonce)!.poll!.addedOptions;
+      expect(entries.size).toBe(1);
+      if (transition === "added") await answer(addedVote());
+      else if (transition === "expiry") await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
+      else if (transition === "typed") await store.intercept({ cfg: {}, message: { accountId: "default", conversation, senderId: identity.email, text: "2" } });
+      else if (transition === "clear") store.clear();
+      else if (transition === "already terminal" || transition === "denied") {
+        gateway.resolveOption.mockResolvedValueOnce({ status: transition === "denied" ? "denied" : "already-terminal" });
+        await answer();
+      } else if (transition === "canned") await answer();
+      else await gateway.registerChannelDelivery.mock.calls[0][0].finalize(
+        transition === "external answer" ? "Answered" : transition === "external expiry" ? "Timed out" : "Cancelled");
+      expect(entries.size).toBe(0);
+    },
+  );
+
+  it("retains the first text for a duplicate added key below the cap", async () => {
+    register();
+    await answer(added("Original"));
+    await answer(added("Replacement"));
+    expect(await answer(addedVote())).toMatchObject({ optionValue: "Original" });
   });
 
   it("bounds added-option count and rejects overlong text without truncating answers", async () => {
@@ -222,7 +295,6 @@ describe("native poll question bindings", () => {
     await answer(addedVote());
     expect(gateway.resolveOption).not.toHaveBeenCalled();
     for (let idx = 0; idx < 65; idx++) await answer(added(`Choice ${idx}`, 8, idx));
-    await answer(added("Replacement", 8, 63));
     await answer(addedVote(8, "8,64"));
     expect(gateway.resolveOption).not.toHaveBeenCalled();
     expect(await answer(addedVote(8, "8,63"))).toMatchObject({ optionValue: "Choice 63" });

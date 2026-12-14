@@ -9,26 +9,39 @@ authorization path; recording an option never settles or dispatches a user turn.
 The ordered submessage loop awaits recording before processing the next vote.
 No queue acknowledgement, ingress, broker, dependency or core API changes.
 
-- An authenticated expected sender's `new_option` records `<sender_id>,<idx>` on
-  that live, account/realm/conversation/source-checked poll. Only that same sender's
+- Added options are eligible only when the presentation includes a structured
+  question button for the same question ID with `intent: "custom-input"` (core's
+  Other button). Reply guidance is not an eligibility signal. An authenticated
+  expected sender's `new_option` records `<sender_id>,<idx>` on that live,
+  account/realm/conversation/source-checked poll. Only that same sender's
   `vote:1` on the recorded key can submit it. Options authored by somebody else
   remain ignored even when the expected sender votes: accepting third-party text
   would lose the requested provenance of a personally authored Other answer.
 - Each binding retains at most 64 added options, each at most 4,096 UTF-16 code
   units. Empty/whitespace-only and oversized options are ignored, not silently
   truncated into different answers. Duplicate keys retain their original text.
-  Answers preserve the authored text, trimmed; only the heading is whitespace-
-  normalized, stripped of markdown/mention delimiters and capped at 512 characters
-  including `Answered: ` and ` by <name>`. Names are capped at 100 characters.
+  The map is cleared on terminal transition or removal. Answers preserve the
+  authored text, trimmed. Headings normalize whitespace and are capped at 512
+  UTF-16 code units including `Answered: ` and ` by <name>` (name capped at 100).
+  Canned and user-authored punctuation is preserved: Zulip 13.4's
+  [`render_question`](https://github.com/zulip/zulip/blob/13.4/web/src/poll_widget.ts#L108-L121)
+  inserts it with `.text(question)`, so Markdown, HTML and mentions are literal.
 - A new option alone and unvotes never answer. Added votes use the same resolving,
-  terminal, deadline, late-authorizer and retry handling as canned votes. Internal
+  terminal, deadline and late-authorizer handling as canned votes. A permanent
+  Gateway invalid-answer or `question.resolve` schema rejection consumes the
+  added vote, releases the resolving lock and logs a warning without editing the
+  heading. Transient failures still defer the queue prefix and retry. Internal
   added-option controls require monitor vote provenance and cannot be typed to
   bypass it. Gateway settlement remains the cross-surface first-answer arbiter.
-- Poll typed replies matching the actual capped display text (`label: description`),
-  case-insensitively, with or without its exact `(N) ` prefix, select the canonical
-  value. Ambiguous identical displays require the prefix. Existing canonical label,
-  numeric, zform and ordinary free-text inbound behavior remains unchanged.
-  Malformed presentation option blocks retain the label-only fallback.
+- Numbered poll replies select by index; if a label or the actual capped display
+  text (`label: description`) follows, it must match that same index. Unprefixed
+  matches are collected case-insensitively across canonical labels and display
+  text. If more than one index matches, no option is selected. With Other,
+  display-only ambiguity goes to ordinary text handling. If the reply also
+  matches a canonical label, it must be numbered or rephrased: core would
+  otherwise resolve that label as a declared option, even with Other enabled.
+  Malformed presentation option blocks retain the label-only fallback. Zform
+  matching is unchanged.
 
 ### Free-text settlement evidence (pinned OpenClaw 2026.9.6)
 
@@ -36,20 +49,34 @@ The SDK **does** support the existing free-text write; `customInput:true` is onl
 the transition that retains the question for later typing, not a settlement API.
 Inspection paths below are under the checkout's `node_modules/openclaw/dist/`:
 
-1. `gateway-question-D6Akq99v.mjs:238–243` normalizes a typed non-option answer to
-   its trimmed text when `isOther` is true. Lines 436–445 serialize that answer
-   through `buildAgentQuestionAnswers` into `question.resolve`.
-2. `gateway-question-dispatch-DH-pccWf.mjs:25–26` constructs
+1. `normalizeAgentHarnessUserInputAnswer` in `gateway-question-D6Akq99v.mjs`
+   recognizes canonical answers first and otherwise normalizes an Other answer
+   to its trimmed text. The same module calls `buildAgentQuestionAnswers` and
+   invokes `question.resolve`.
+2. `buildAgentQuestionAnswers` in `gateway-question-dispatch-DH-pccWf.mjs` constructs
    `{answers:{[questionId]:[text]}}` for that typed path.
-3. `question-gateway-runtime-BkHZrpr2.mjs:56–66` forwards an explicit `optionValue`
+3. `resolveQuestionOverGateway` in `question-gateway-runtime-BkHZrpr2.mjs` forwards an explicit `optionValue`
    verbatim into exactly that same `question.resolve` answers shape, after calling
    the supplied authorizer. It does not require an explicit value to be a declared
-   option. `question-manager-qGFSWUta.mjs:239–257` trims/canonicalizes values and
+   option. `validateAnswers` in `question-manager-qGFSWUta.mjs` trims/canonicalizes values and
    rejects unknown options only when `isOther` is false. Core remains the owner of
    that permission and first-wins settlement.
-4. `src/zulip/question-zform.ts:829–846` selects the recorded trimmed text and uses
-   that existing SDK writer. No invented `freeText`, custom RPC or ordinary-agent
-   dispatch is used for a poll tap.
+4. [`ZulipQuestionZformStore.intercept`](../src/zulip/question-zform.ts) selects the
+   recorded trimmed text and uses that existing SDK writer. No invented
+   `freeText`, custom RPC or ordinary-agent dispatch is used for a poll tap.
+
+### PR #163 review cycle 2: test-value ledger
+
+The `test-value-audit` skill is unavailable; these checks use the existing store
+and real-storage monitor fixtures. No test-only production API was added.
+
+| Contract | Primary boundary and regression evidence |
+| --- | --- |
+| Other eligibility; permanent and transient vote outcomes | The real-storage monitor checkpoint fixture covers missing Other, both permanent Gateway rejection shapes, and a transient settlement. Permanent cases advance directly to cursor 9; transient uses cursor 3 to replay the vote. Also checks edits, warning and no ingress or ordinary dispatch. |
+| Numbered and ambiguous replies | Store recognition and interception test cross-form collisions with and without Other, mismatched numbered text, and display-only ambiguity with Other. Store tests assert no Gateway write for ambiguous input; pinned core source establishes why canonical-label collisions must not be forwarded. |
+| Bound added-option retention | Store terminal fixtures inspect the existing retained map because the public vote API already ignores terminal entries regardless of retention. A standalone duplicate-key case exercises the first-write rule below the cap and complements the capacity test. |
+| Literal headings | Store tests inspect the outbound submessage on both canned paths and a long added answer. Zulip source establishes literal web rendering; tests do not assert live web/mobile behavior. |
+| Reference accuracy | Pinned SDK and plugin symbols were checked directly; symbol references replace brittle line ranges. |
 
 ### Test-value gate
 

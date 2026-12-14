@@ -93,6 +93,7 @@ describe("native poll question bindings", () => {
 
   const added = (option = "BBQ", sender_id = 8, idx = 1) => event({ sender_id, content: JSON.stringify({ type: "new_option", idx, option }) });
   const addedVote = (sender_id = 8, key = "8,1") => event({ sender_id, content: JSON.stringify({ type: "vote", key, vote: 1 }) });
+  const record = (option = "BBQ", idx = 1) => store.readVote({ event: added(option, 8, idx), accountId: "default", client, botUserId: "999" });
 
   it.each([false, true])("disambiguates cross-form collisions with Other=%s", async customInput => {
     const options = ["Staging", "Staging: quick"];
@@ -211,13 +212,43 @@ describe("native poll question bindings", () => {
       .toMatchObject({ status: "answered", optionValue: "Production" });
   });
 
-  it("settles an authorized added-option vote as trimmed free text", async () => {
+  it("settles an authorized add immediately as trimmed free text", async () => {
     register();
-    await answer(added("  BBQ  "));
-    expect(gateway.resolveOption).not.toHaveBeenCalled();
-    expect(await answer(addedVote())).toMatchObject({ status: "answered", optionValue: "BBQ" });
+    expect(await answer(added("  BBQ  "))).toMatchObject({ status: "answered", optionValue: "BBQ" });
     expect(gateway.resolveOption).toHaveBeenCalledWith(expect.objectContaining({ optionValue: "BBQ", senderId: identity.email }));
     expect(edits[0].question).toBe("Answered: BBQ by Alice");
+  });
+
+  it("settles once when an add and its vote arrive back to back", async () => {
+    register();
+    const results = await Promise.all([answer(added()), answer(addedVote())]);
+    expect(results[0]).toMatchObject({ status: "answered", optionValue: "BBQ" });
+    await answer(addedVote());
+    expect(gateway.resolveOption).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ optionValue: "BBQ" }));
+    expect(edits).toEqual([{ type: "question", question: "Answered: BBQ by Alice" }]);
+  });
+
+  it("uses the added text and envelope identity, not forged vote or sender fields", async () => {
+    register();
+    expect(await answer(event({ content: JSON.stringify({ type: "new_option", idx: 1, option: "BBQ",
+      key: "canned,1", sender_id: 9, sender_email: "mallory@example.test" }) })))
+      .toMatchObject({ status: "answered", optionValue: "BBQ" });
+    expect(gateway.resolveOption).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ optionValue: "BBQ", senderId: identity.email }));
+  });
+
+  it("keeps the vote fallback when an add was read but not settled", async () => {
+    register();
+    await record();
+    expect(gateway.resolveOption).not.toHaveBeenCalled();
+    expect(await answer(addedVote())).toMatchObject({ status: "answered", optionValue: "BBQ" });
+  });
+
+  it("ignores an add on a question without custom input", async () => {
+    register(payload());
+    await answer(added());
+    await answer(addedVote());
+    expect(gateway.resolveOption).not.toHaveBeenCalled();
+    expect(await answer()).toMatchObject({ status: "answered" });
   });
 
   it("ignores someone else's added option even when the authorized user votes", async () => {
@@ -232,7 +263,7 @@ describe("native poll question bindings", () => {
 
   it("ignores a non-authorized vote on the authorized user's added option", async () => {
     register();
-    await answer(added());
+    await record();
     Object.assign(identity, { user_id: 9, email: "mallory@example.test" });
     await answer(addedVote(9));
     expect(gateway.resolveOption).not.toHaveBeenCalled();
@@ -240,9 +271,9 @@ describe("native poll question bindings", () => {
     expect(await answer(addedVote())).toMatchObject({ status: "answered" });
   });
 
-  it("does not settle new_option or an unvote", async () => {
+  it("does not settle an unvote", async () => {
     register();
-    await answer(added());
+    await record();
     await answer(event({ content: JSON.stringify({ type: "vote", key: "8,1", vote: 0 }) }));
     expect(gateway.resolveOption).not.toHaveBeenCalled();
     expect(edits).toEqual([]);
@@ -251,13 +282,12 @@ describe("native poll question bindings", () => {
 
   it.each(["canned", "typed"])("first added answer wins a race against %s", async kind => {
     register();
-    await answer(added());
     let release!: () => void;
     gateway.resolveOption.mockImplementationOnce(async request => {
       await new Promise<void>(resolve => { release = resolve; });
       return { status: "answered", optionValue: request.optionValue };
     });
-    const pending = answer(addedVote());
+    const pending = answer(added());
     await vi.waitFor(() => expect(gateway.resolveOption).toHaveBeenCalledTimes(1));
     if (kind === "canned") await answer();
     else await store.intercept({ cfg: {}, message: { accountId: "default", conversation, senderId: identity.email, text: "Production" } });
@@ -268,18 +298,18 @@ describe("native poll question bindings", () => {
     expect(gateway.resolveOption).toHaveBeenCalledTimes(1);
   });
 
-  it("ignores added-option votes after expiry", async () => {
+  it.each(["expired", "terminal"])("ignores adds and their votes on an %s poll", async state => {
     vi.useFakeTimers();
     register();
+    if (state === "expired") await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
+    else await gateway.registerChannelDelivery.mock.calls[0][0].finalize("Cancelled");
     await answer(added());
-    await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
     await answer(addedVote());
     expect(gateway.resolveOption).not.toHaveBeenCalled();
   });
 
-  it.each(["canned", "typed"])("an in-flight %s answer wins against an added-option vote", async kind => {
+  it.each(["canned", "typed"])("an in-flight %s answer wins against an add", async kind => {
     register();
-    await answer(added());
     let release!: () => void;
     gateway.resolveOption.mockImplementationOnce(async request => {
       await new Promise<void>(resolve => { release = resolve; });
@@ -288,7 +318,7 @@ describe("native poll question bindings", () => {
     const pending = kind === "canned" ? answer() : store.intercept({ cfg: {}, message: {
       accountId: "default", conversation, senderId: identity.email, text: "Production" } });
     await vi.waitFor(() => expect(gateway.resolveOption).toHaveBeenCalledTimes(1));
-    await answer(addedVote());
+    await answer(added());
     release();
     expect(await pending).toMatchObject({ status: "answered", optionValue: "Production" });
     await answer(addedVote());
@@ -305,15 +335,13 @@ describe("native poll question bindings", () => {
     target.sender_id = "999";
     await answer(addedVote());
     expect(gateway.resolveOption).not.toHaveBeenCalled();
-    await answer(added());
-    expect(await answer(addedVote())).toMatchObject({ status: "answered", optionValue: "BBQ" });
+    expect(await answer(added())).toMatchObject({ status: "answered", optionValue: "BBQ" });
   });
 
   it("preserves trimmed answer text and bounds the literal added-answer heading", async () => {
     register();
     const text = `**BBQ**\n[link](https://example.test) ${"x".repeat(1000)}`;
-    await answer(added(`  ${text}  `));
-    expect(await answer(addedVote())).toMatchObject({ optionValue: text });
+    expect(await answer(added(`  ${text}  `))).toMatchObject({ optionValue: text });
     expect(edits[0].question.length).toBeLessThanOrEqual(512);
     expect(edits[0].question).toMatch(/^Answered: \*\*BBQ\*\* \[link\]\(https:\/\/example\.test\)/u);
     expect(edits[0].question).not.toContain("\n");
@@ -332,7 +360,7 @@ describe("native poll question bindings", () => {
     "releases recorded text on %s", async transition => {
       vi.useFakeTimers();
       const { nonce } = register();
-      await answer(added());
+      await record();
       // Terminal votes are already inert on the public API; inspect the retained map itself.
       const entries = store["bindings"].get(nonce)!.poll!.addedOptions;
       expect(entries.size).toBe(1);
@@ -352,8 +380,8 @@ describe("native poll question bindings", () => {
 
   it("retains the first text for a duplicate added key below the cap", async () => {
     register();
-    await answer(added("Original"));
-    await answer(added("Replacement"));
+    await record("Original");
+    await record("Replacement");
     expect(await answer(addedVote())).toMatchObject({ optionValue: "Original" });
   });
 
@@ -362,7 +390,7 @@ describe("native poll question bindings", () => {
     await answer(added("x".repeat(4097)));
     await answer(addedVote());
     expect(gateway.resolveOption).not.toHaveBeenCalled();
-    for (let idx = 0; idx < 65; idx++) await answer(added(`Choice ${idx}`, 8, idx));
+    for (let idx = 0; idx < 65; idx++) await record(`Choice ${idx}`, idx);
     await answer(addedVote(8, "8,64"));
     expect(gateway.resolveOption).not.toHaveBeenCalled();
     expect(await answer(addedVote(8, "8,63"))).toMatchObject({ optionValue: "Choice 63" });

@@ -62,8 +62,11 @@ Polls are sent as `/poll` content with canonical-order numbered, single-line lab
 The question is the poll heading, not a duplicate text/options message; only extra
 presentation prose is sent separately. Numbers, option text and free-text replies
 still work without the text list.
-Only positive votes on the original `canned,N` options from the bound authorized
-sender can answer; added options, unvotes and later votes cannot. Account, realm/bot,
+Positive votes on the original `canned,N` options from the bound authorized sender
+can answer. When the question permits custom input, that sender's **Add option**
+submission answers immediately with their text; no vote is needed. A vote on their
+recorded added option remains a fallback if the addition did not settle. Others'
+additions, unvotes and later votes cannot answer. Account, realm/bot,
 actual sent message/conversation and current inbound authorization are checked.
 The first accepted answer settles the Gateway question and edits its heading to
 `Answered: <option> by <name>`, retaining the poll message. After one hour, the local

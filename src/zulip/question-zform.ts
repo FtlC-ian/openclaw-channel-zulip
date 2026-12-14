@@ -756,7 +756,7 @@ export class ZulipQuestionZformStore {
       if (!poll.customInput || !Number.isSafeInteger(vote.idx) || (vote.idx as number) < 0 || typeof vote.option !== "string" ||
           !pollLine(vote.option) || vote.option.length > MAX_ADDED_OPTION_LENGTH) return;
     } else if (vote.type !== "vote" || vote.vote !== 1 || typeof vote.key !== "string") return;
-    const match = typeof vote.key === "string" ? /^canned,([0-3])$/u.exec(vote.key) : null;
+    const match = !isAdded && typeof vote.key === "string" ? /^canned,([0-3])$/u.exec(vote.key) : null;
     const addedKey = isAdded ? `${event.sender_id},${vote.idx}` : vote.key as string;
     if (!isAdded && !(match && binding.optionValues[Number(match[1])]) &&
         !(poll.customInput && addedKey.startsWith(`${event.sender_id},`) && poll.addedOptions.has(addedKey))) return;
@@ -784,7 +784,7 @@ export class ZulipQuestionZformStore {
         if (isAdded) {
           if (!poll.addedOptions.has(addedKey) && poll.addedOptions.size < MAX_ADDED_OPTIONS)
             poll.addedOptions.set(addedKey, (vote.option as string).trim());
-          return;
+          if (!poll.addedOptions.has(addedKey)) return;
         }
         return { ...message, sender_id: user.id, sender_email: user.email,
           sender_full_name: user.full_name,

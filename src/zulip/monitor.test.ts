@@ -3046,7 +3046,7 @@ describe("reaction continuation ingress", () => {
         }
         state.sendMessageZulip.mockClear();
         state.client.request.mockClear();
-        state.pollResponses = [{ result: "success", events: [1, 2, ...(form === "poll-added" ? [3] : [])].map((id) => isPoll ? {
+        state.pollResponses = [{ result: "success", events: (form === "poll-added" ? [1] : [1, 2]).map((id) => isPoll ? {
           id, type: "submessage", message_id: 9100, sender_id: 8, msg_type: "widget",
           content: JSON.stringify(form === "poll-added" && id === 1 ? { type: "new_option", idx: 1, option: "BBQ" }
             : { type: "vote", key: form === "poll-added" ? "8,1" : "canned,1", vote: 1 }),
@@ -6162,7 +6162,7 @@ describe("reaction continuation ingress", () => {
         msg_type: "widget", content: JSON.stringify(data) });
       const batch = [{ id: 1, type: "heartbeat" },
         ...(addedVote ? [submessage(3, { type: "new_option", idx: 1, option: "BBQ" })] : []),
-        submessage(5, { type: "vote", key: addedVote ? "8,1" : "canned,1", vote: 1 }),
+        ...(!coreFailure || failure === "transient settlement" ? [submessage(5, { type: "vote", key: addedVote ? "8,1" : "canned,1", vote: 1 })] : []),
         ...(coreFailure ? [submessage(8, { type: "vote", key: "canned,1", vote: 1 })] : []),
         { id: 9, type: "heartbeat" }];
       const cursors: number[] = [];
@@ -6183,7 +6183,7 @@ describe("reaction continuation ingress", () => {
         }
         await pumpUntil(() => done);
         await running;
-        expect(cursors).toEqual(failure === "shutdown" ? [0] : failure === "transient settlement" ? [0, 3, 9]
+        expect(cursors).toEqual(failure === "shutdown" ? [0] : failure === "transient settlement" ? [0, 1, 9]
           : addedVote || failure === "permanent" || failure === "gone-result" ? [0, 9] : [0, 1, 9]);
         expect(registerZulipQueueMock).toHaveBeenCalledTimes(1);
         expect(questionRuntimeMocks.resolveOption).toHaveBeenCalledTimes(coreFailure ? 2 : ["transient", "timeout"].includes(failure) ? 1 : 0);

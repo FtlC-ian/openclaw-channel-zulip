@@ -115,6 +115,51 @@ the imported parser proves real core reinterpretation, not live settlement.
 Independent review and live Zulip/Gateway smoke remain parent-owned. No push,
 external comment or reviewer request was made in this local-only cycle.
 
+### Cycle 2 supplemental whitespace finding
+
+`coreCouldSelect` now trims canonical option values before case-folding, matching
+the existing local-choice comparisons and durable option hashes. The remaining
+canonical comparisons in `resolveFallbackOption`, binding validation, button
+mapping and durable hashing already use `trim().toLowerCase()`; displayed poll
+options are already whitespace-normalized by poll rendering. No second raw
+canonical comparison was found in the hold logic.
+
+Exact SDK evidence matters here: pinned 2026.9.6
+`gateway-question-D6Akq99v.mjs:245-253` trims the **reply**, gives numeric indices
+precedence, then compares labels case-insensitively **without trimming labels in
+that function**. Model-authored labels are trimmed earlier by
+`ask-user-tool-normalization-2WsyzPxb.mjs:20`. If raw padded labels reach the
+parser with Other enabled, it returns the trimmed reply; the real Gateway
+`question-manager-qGFSWUta.mjs:251-255` then compares both label and reply trimmed
+and returns the original canonical label. Thus a raw padded label can still be
+selected downstream, even though the parser alone treated it as Other text.
+Installed 2026.12.8 has the same reply trimming/index-first/label case-folding
+behavior in `gateway-question-DkyPO7Kh.mjs:9`, plus exact option-value matching
+and label eligibility restrictions for Other with explicit values. Its
+`question-manager-DrmUh1ux.mjs:3` likewise trims ordinary labels/replies during
+canonicalization. The guard deliberately covers that downstream selection, not
+just the parser's label comparison; it does not alter settlement values.
+
+Manual test-value gate (audit skill read again returned unavailable): the store
+entry-point regression owns leading- and trailing-whitespace canonical values
+after local expiry, where local matching no longer intercepts. It imports the
+real pinned parser **and** QuestionManager, asserting trimmed parser output and
+the manager's public request/resolve result containing the original padded
+canonical label, then proves the plugin holds that same reply without a Gateway
+write. This is distinct from the existing unpadded real-parser cases and uses no
+copied normalization or new production seam. It proves real SDK interpretation
+and plugin handling, not live Gateway transport/session resumption.
+
+Fail-before on unchanged production at `fb91fc0d54fef479fdaacc904054184209d6f709`:
+**2 failed / 137 skipped** (1 file, exit 1); both SDK pipelines selected the
+padded choice, but plugin recognition returned false. Log:
+`zulip170-cycle2-whitespace-red.log`. Final verification: **42 Vitest files /
+1,370 tests passed**, **15 script tests passed**, build/TypeScript, manifest,
+**36 SDK specifiers**, and `git diff --check` passed. Logs:
+`zulip170-cycle2-whitespace-{full,build}.log` in task TMPDIR. This is an additional
+local commit on top of `fb91fc0`, not a history rewrite; no push, external
+comment or reviewer request.
+
 ## Clean typed answers and mobile hint (#168)
 
 Structural constraints: the monitor owns context enrichment; Gateway/core owns

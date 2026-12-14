@@ -114,6 +114,34 @@ describe("native poll question bindings", () => {
     expect(gateway.resolveOption).not.toHaveBeenCalled();
   });
 
+  it.each([" Staging", "Staging "])("holds a whitespace-padded canonical choice accepted by the real SDK: %j", async label => {
+    vi.useFakeTimers();
+    register(payload([label, "Production"], [label, "Production"]));
+    await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
+    const dist = new URL("../../node_modules/openclaw/dist/", import.meta.url);
+    const bundles = await readdir(dist);
+    const parserBundle = bundles.find(name => /^gateway-question-[A-Za-z0-9_-]+\.mjs$/u.test(name) && !name.includes("dispatch"))!;
+    const managerBundle = bundles.find(name => /^question-manager-[A-Za-z0-9_-]+\.mjs$/u.test(name))!;
+    const core = await import(/* @vite-ignore */ new URL(parserBundle, dist).href);
+    const { t: QuestionManager } = await import(/* @vite-ignore */ new URL(managerBundle, dist).href);
+    const options = [label, "Production"].map(label => ({ label }));
+    const parsed = core.c([{ id: "q", options, isOther: true }], "  Staging  ");
+    expect(parsed).toEqual({ answers: { q: { answers: ["Staging"] } } });
+    const manager = new QuestionManager();
+    try {
+      manager.request({ id: questionId, questions: [{ questionId: "q", options, isOther: true }], timeoutMs: 60_000 });
+      expect(manager.resolve(questionId, { answers: { q: parsed.answers.q.answers } })).toEqual({
+        status: "answered", answers: { answers: { q: [label] } },
+      });
+    } finally { manager.close(); await manager.drain(); }
+    const message = { accountId: "default", conversation, senderId: identity.email, text: "  Staging  " };
+    expect(store.recognizes(message)).toBe(true);
+    expect(await store.intercept({ cfg: {}, message })).toMatchObject({
+      status: "rejected", feedback: expect.stringMatching(/rephrase/iu),
+    });
+    expect(gateway.resolveOption).not.toHaveBeenCalled();
+  });
+
   it.each(["local expiry", "refused settlement"])("releases a locally closed binding only after core finalizes: %s", async reason => {
     vi.useFakeTimers();
     const preparation = register();

@@ -857,7 +857,7 @@ export class ZulipQuestionZformStore {
     return this.identityBindings(message).find(binding =>
       !binding.coreFinalized && (binding.terminal || binding.expiresAt > Date.now()) &&
       ((index >= 0 && Boolean(binding.optionValues[index])) || binding.optionValues.some(value =>
-        value.toLowerCase() === (binding.restored ? bindingHash(text.toLowerCase()) : text.toLowerCase()))));
+        value.trim().toLowerCase() === (binding.restored ? bindingHash(text.toLowerCase()) : text.toLowerCase()))));
   }
 
   private fallbackBindings(message: ZulipQuestionControlMessage): ZulipQuestionBinding[] {

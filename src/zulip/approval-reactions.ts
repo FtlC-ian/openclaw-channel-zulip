@@ -82,7 +82,61 @@ export function stripLeadingZulipApprovalBotMention(text: string, bot: { userId?
   return trimmed.slice(match[0].length);
 }
 
-export async function startZulipApprovalObserver(params: { cfg: OpenClawConfig; accountId: string; zulipClient?: ZulipClient; abortSignal?: AbortSignal; onRestored?: () => void; onError: (error: unknown) => void }): Promise<(() => void) & { restorationReady: Promise<boolean> }> {
+const warnedObserverScopes = new Set<string>();
+
+type ApprovalObserverParams = { cfg: OpenClawConfig; getConfig?: () => OpenClawConfig; accountId: string; zulipClient?: ZulipClient; abortSignal?: AbortSignal; onRestored?: () => void; onUnavailable?: () => void; onWarning?: (message: string) => void; onError: (error: unknown) => void };
+
+export async function startZulipApprovalObserver(params: ApprovalObserverParams): Promise<(() => void) & { restorationReady: Promise<boolean> }> {
+  let active: { controller: AbortController; stop?: () => void } | undefined;
+  let approversKey: string | undefined;
+  let stopped = params.abortSignal?.aborted ?? false;
+  const reportError = (error: unknown) => {
+    const scope = String(error).match(/missing scope: (operator\.[\w.]+)/u)?.[1];
+    if (!scope) { params.onError(error); return; }
+    if (warnedObserverScopes.has(scope)) return;
+    warnedObserverScopes.add(scope);
+    params.onWarning?.(`zulip: approval terminal observer unavailable: missing scope: ${scope}. Ask the Gateway operator to verify/repair the running host so approval-list RPCs accept operator.approvals, then restart the Zulip channel (see docs/APPROVAL_REACTIONS.md). Held approval controls remain pending for up to 24 hours; no admin scope is requested.`);
+  };
+  const reconcile = async () => {
+    if (stopped) return;
+    const cfg = params.getConfig?.() ?? params.cfg;
+    const approvers = resolveZulipApprovers(cfg, params.accountId);
+    const key = JSON.stringify([...approvers].sort());
+    if (key === approversKey) return;
+    approversKey = key;
+    active?.controller.abort();
+    active?.stop?.();
+    active = undefined;
+    params.onUnavailable?.();
+    if (!approvers.length) return;
+    const current = { controller: new AbortController(), stop: undefined as (() => void) | undefined };
+    active = current;
+    try {
+      const observer = await connectZulipApprovalObserver({ ...params, cfg, abortSignal: current.controller.signal,
+        onError: reportError,
+        onRestored: () => { if (!current.controller.signal.aborted) params.onRestored?.(); },
+      });
+      current.stop = observer;
+      if (current.controller.signal.aborted) observer();
+      return observer;
+    } catch (error) { if (!current.controller.signal.aborted) reportError(error); }
+  };
+  const stop = () => {
+    stopped = true;
+    clearInterval(timer);
+    active?.controller.abort();
+    active?.stop?.();
+    params.abortSignal?.removeEventListener("abort", stop);
+  };
+  const timer = setInterval(() => { void reconcile().catch(reportError); }, 1000);
+  timer.unref?.();
+  params.abortSignal?.addEventListener("abort", stop, { once: true });
+  const initial = await reconcile();
+  if (stopped) stop();
+  return Object.assign(stop, { restorationReady: initial?.restorationReady ?? Promise.resolve(false) });
+}
+
+async function connectZulipApprovalObserver(params: ApprovalObserverParams): Promise<(() => void) & { restorationReady: Promise<boolean> }> {
   if (params.abortSignal?.aborted) return Object.assign(() => {}, { restorationReady: Promise.resolve(false) });
   if (!resolveZulipApprovers(params.cfg, params.accountId).length) return Object.assign(() => {}, { restorationReady: Promise.resolve(false) });
   const { createOperatorApprovalsGatewayClient, startGatewayClientWhenEventLoopReady } = await import("openclaw/plugin-sdk/gateway-runtime");
@@ -94,16 +148,18 @@ export async function startZulipApprovalObserver(params: { cfg: OpenClawConfig; 
   void restorationReady.then(() => { clearTimeout(timer); params.abortSignal?.removeEventListener("abort", cancel); });
   const client = await createOperatorApprovalsGatewayClient({
     config: params.cfg, clientDisplayName: "Zulip approval terminal observer",
-    onEvent: (event) => { void zulipApprovalReactions.observeTerminal(params.accountId, event).catch(params.onError); },
+    onEvent: (event) => { if (!params.abortSignal?.aborted) void zulipApprovalReactions.observeTerminal(params.accountId, event).catch(params.onError); },
     onConnectError: (error) => { settle(false); params.onError(error); },
     onHelloOk: () => {
+      if (params.abortSignal?.aborted) return;
       const restored = () => { settle(true); params.onRestored?.(); };
       if (params.zulipClient) void zulipApprovalReactions.restore({ ...params, client: params.zulipClient, request: (method) => client.request(method, {}) })
         .then(restored, error => { settle(false); params.onError(error); });
       else restored();
     },
   }).catch(error => { settle(false); throw error; });
-  const stop = () => { settle(false); client.stop(); params.abortSignal?.removeEventListener("abort", stop); };
+  let stopped = false;
+  const stop = () => { if (stopped) return; stopped = true; settle(false); client.stop(); params.abortSignal?.removeEventListener("abort", stop); };
   params.abortSignal?.addEventListener("abort", stop, { once: true });
   try {
     if (params.abortSignal?.aborted) stop();

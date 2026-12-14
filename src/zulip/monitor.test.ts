@@ -1211,6 +1211,42 @@ describe("reaction continuation ingress", () => {
     } finally { controller.abort(); observe.mockRestore(); }
   });
 
+  it("ignores stale observer callbacks after live approvers are removed during restoration", async () => {
+    const { startZulipApprovalObserver, zulipApprovalReactions } = await import("./approval-reactions.js");
+    const live = { channels: { zulip: { allowFrom: ["ian@example.test"] } } } as any;
+    let finishRestore!: () => void;
+    const restore = vi.spyOn(zulipApprovalReactions, "restore").mockImplementationOnce(() => new Promise(resolve => { finishRestore = resolve; }));
+    const observe = vi.spyOn(zulipApprovalReactions, "observeTerminal").mockResolvedValue(undefined);
+    const onRestored = vi.fn();
+    const onUnavailable = vi.fn();
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout"] });
+    const observer = await startZulipApprovalObserver({ cfg: structuredClone(live), getConfig: () => live, accountId: "default", zulipClient: state.client, onRestored, onUnavailable, onError: vi.fn() });
+    try {
+      expect(restore).toHaveBeenCalledTimes(1);
+      const callbacks = approvalObserverMocks.create.mock.calls[0][0];
+      live.channels.zulip.allowFrom = [];
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(approvalObserverMocks.stop).toHaveBeenCalledTimes(1);
+      expect(await observer.restorationReady).toBe(false);
+      callbacks.onEvent({ event: "exec.approval.resolved", payload: { id: "stale", decision: "deny" } });
+      callbacks.onHelloOk();
+      finishRestore();
+      await Promise.resolve();
+      expect(onRestored).not.toHaveBeenCalled();
+      expect(observe).not.toHaveBeenCalled();
+      expect(restore).toHaveBeenCalledTimes(1);
+      expect(onUnavailable).toHaveBeenCalledTimes(2);
+      live.channels.zulip.allowFrom = ["other@example.test"];
+      await vi.advanceTimersByTimeAsync(1000);
+      await vi.waitFor(() => expect(approvalObserverMocks.create).toHaveBeenCalledTimes(2));
+      await vi.waitFor(() => expect(onRestored).toHaveBeenCalledTimes(1));
+      observer();
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(approvalObserverMocks.stop).toHaveBeenCalledTimes(2);
+      expect(approvalObserverMocks.create).toHaveBeenCalledTimes(2);
+    } finally { observer(); restore.mockRestore(); observe.mockRestore(); vi.useRealTimers(); }
+  });
+
   it("routes reaction events with live account identity without dispatching an agent turn", async () => {
     const { zulipApprovalReactions } = await import("./approval-reactions.js");
     const react = vi.spyOn(zulipApprovalReactions, "react").mockResolvedValue(undefined);
@@ -6147,7 +6183,7 @@ describe("reaction continuation ingress", () => {
       } finally { restore.mockRestore(); await fixture.dispose(); }
     });
 
-    it("holds replay when an approver is added after observer startup", async () => {
+    it("restores replay using live approvers rather than the startup config", async () => {
       const fixture = await prepareApprovalReplay();
       const live = structuredClone(state.core.config);
       state.core.config.channels.zulip.allowFrom = [];
@@ -6157,11 +6193,62 @@ describe("reaction continuation ingress", () => {
       state.abortController = controller;
       try {
         await monitorZulipProvider({ config: state.core.config, getConfig: () => live, runtime, abortSignal: controller.signal });
-        expect(await fixture.raw.listPending({ limit: "all" })).toHaveLength(1);
-        expect(runtime.error).toHaveBeenCalledWith(expect.stringContaining("Approval restoration unavailable"));
-        expect(approvalGatewayMocks.resolve).not.toHaveBeenCalled();
+        expect(await fixture.raw.listPending({ limit: "all" })).toHaveLength(0);
+        expect(approvalGatewayMocks.resolve).toHaveBeenCalledTimes(1);
         expect(state.core.channel.inbound.dispatch).not.toHaveBeenCalled();
       } finally { controller.abort(); await fixture.dispose(); }
+    });
+
+    it("wakes a held approval when live config gains approvers and stops on removal during a long poll", async () => {
+      const fixture = await prepareApprovalReplay();
+      const live = structuredClone(state.core.config);
+      live.channels.zulip.allowFrom = [];
+      state.core.config.channels.zulip.allowFrom = [];
+      const controller = new AbortController();
+      state.autoAbort = false;
+      const runtime = { log: vi.fn(), error: vi.fn(), exit: vi.fn() };
+      // The first replay sees approvers after the initial observer was skipped.
+      const { startZulipApprovalObserver } = await import("./approval-reactions.js");
+      const approvals = await import("./approval-reactions.js");
+      const start = vi.spyOn(approvals, "startZulipApprovalObserver").mockImplementationOnce(async params => {
+        const observer = await startZulipApprovalObserver(params);
+        live.channels.zulip.allowFrom = ["user8@zlp.pubnerd.app"];
+        return observer;
+      });
+      let polling!: () => void;
+      const polled = new Promise<void>(resolve => { polling = resolve; });
+      getZulipEventsWithRetryMock.mockImplementationOnce(() => new Promise(resolve => {
+        polling();
+        controller.signal.addEventListener("abort", () => resolve({ result: "success", events: [] }), { once: true });
+      }));
+      const { monitorZulipProvider } = await import("./monitor.js");
+      const running = monitorZulipProvider({ config: state.core.config, getConfig: () => live, runtime, abortSignal: controller.signal });
+      try {
+        await polled;
+        expect(await fixture.raw.listPending({ limit: "all" })).toHaveLength(1);
+        await vi.waitFor(() => expect(approvalGatewayMocks.resolve).toHaveBeenCalledTimes(1), { timeout: 4000 });
+        await vi.waitFor(async () => expect(await fixture.raw.listPending({ limit: "all" })).toEqual([]));
+        expect(approvalObserverMocks.create).toHaveBeenCalledTimes(1);
+        live.channels.zulip.allowFrom = [];
+        await vi.waitFor(() => expect(approvalObserverMocks.stop).toHaveBeenCalledTimes(1), { timeout: 2000 });
+        expect(state.core.channel.inbound.dispatch).not.toHaveBeenCalled();
+      } finally { controller.abort(); await running; start.mockRestore(); await fixture.dispose(); }
+    });
+
+    it("warns once per process for a missing observer scope across monitor starts and holds replay", async () => {
+      const fixture = await prepareApprovalReplay();
+      const { zulipApprovalReactions } = await import("./approval-reactions.js");
+      const restore = vi.spyOn(zulipApprovalReactions, "restore").mockRejectedValue(new Error("GatewayClientRequestError: missing scope: operator.admin"));
+      const runtime = { log: vi.fn(), error: vi.fn(), exit: vi.fn() };
+      try {
+        await runMonitorOnce(undefined, runtime);
+        await runMonitorOnce(undefined, runtime);
+        expect(runtime.log.mock.calls.filter(([message]) => message.includes("missing scope: operator.admin"))).toHaveLength(1);
+        expect(runtime.log).toHaveBeenCalledWith(expect.stringContaining("Gateway operator"));
+        expect(runtime.error.mock.calls.filter(([message]) => message.includes("approval terminal observer failed"))).toHaveLength(0);
+        expect(await fixture.raw.listPending({ limit: "all" })).toHaveLength(1);
+        expect(approvalGatewayMocks.resolve).not.toHaveBeenCalled();
+      } finally { restore.mockRestore(); await fixture.dispose(); }
     });
 
     it.each(["BAD_EVENT_QUEUE_ID", "OTHER_ERROR"])("handles real HTTP polling error code %s without text misclassification", async code => {

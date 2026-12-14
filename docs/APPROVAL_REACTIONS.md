@@ -279,6 +279,83 @@ Focused and full verification receipts are listed in the PR draft.
 
 ## Live verification limits
 
+### Live approver changes and observer scope failures (#172, #176)
+
+The account monitor reconciles the resolved approver set from live config every
+second, independently of the 90-second Zulip long poll. It starts observation and
+restoration when approvers appear, replaces the client when the set changes, and
+stops it when the set becomes empty. Restoration readiness is reset on a change;
+only the current observer can wake held approval controls. Account-specific
+`allowFrom` uses the same account resolver as authorization. Actual approval
+settlement still rechecks live authorization; the one-second observation interval
+is not an authorization grace period.
+
+The observer invokes only `exec.approval.list` and/or `plugin.approval.list`, once
+per kind represented in durable approval records, on hello/reconnect. With no
+records it makes no RPC requests. Terminal events are received through the SDK
+client callbacks, not a separate subscription RPC. Resolution remains a separate
+approval-control path; observation never resolves approvals.
+
+The public `createOperatorApprovalsGatewayClient` helper requests exactly
+`operator.approvals`, backend/operator mode and the approvals capability. On local
+loopback it supplies the host's approval-runtime token and omits device identity.
+There is no scope-override parameter on this helper. Plugin Gateway invocation
+scope requests are a different mechanism, restricted to trusted plugins; they
+are not a way for this external channel to acquire admin access (host docs:
+`docs/plugins/sdk-runtime/gateway-and-nodes.md:307-311`).
+
+Source evidence inspected at `/opt/homebrew/lib/node_modules/openclaw`:
+
+- `dist/plugin-sdk/gateway-runtime.js:1` exports the helper from
+  `dist/operator-approvals-client-BE1_dPiR.mjs:3`, which supplies the scopes/token
+  described above. Its bootstrap does not invoke another Gateway RPC
+  (`dist/client-bootstrap-Ljql14y2.mjs:6`).
+- `dist/core-method-policy-IGRyLACj.mjs:9` assigns **both** list methods
+  `operator.approvals`; `exec.approvals.*` (plural approvals, policy management)
+  instead requires `operator.admin`.
+- `dist/method-scopes-C7_5h64-.mjs:9` uses the registered scope, falling back to
+  `operator.admin` for unclassified methods. Admin is not required by the
+  inspected list descriptors.
+- `dist/exec-approval-DHDbmanD.mjs:7` routes the exec list through
+  `listVisiblePendingApprovalRequests`;
+  `dist/approval-record-lookup-j98Of6kr.mjs:3` filters records by visibility and
+  recognizes `operator.approvals` plus the internal approval-runtime identity.
+- **Evidence limit:** `package.json:3` in that installation reports
+  **2026.12.2**, not the reported failing 2026.12.10. These are findings about
+  the available installation, not proof of which method policy the failing
+  12.10 process loaded. The exact 12.10 regression requires that process's
+  installed artifact or method-level rejection trace. No host was installed,
+  upgraded, reconfigured or restarted for this change.
+
+If the running host nevertheless rejects an observer RPC with a missing scope,
+the channel logs one warning per missing scope per process, not an observer error
+on every account start/reconnect. The operator remedy is to verify the running
+Gateway's actual installation and repair/update its method policy so the approval
+list methods accept `operator.approvals`, as the inspected descriptors do, then
+restart the Zulip channel. This is a host compatibility repair, **not** a new
+Zulip config key or a recommendation to grant the plugin `operator.admin`.
+No unsupported alternate RPC or automatic scope elevation is attempted.
+
+Failed restoration remains not-ready: held `/approve` controls remain owned by
+the ingress journal, retry, and expire as logged no-ops after 24 hours measured
+from local receipt. Empty approver sets and revoked actors remain no-ops. A failed
+list is never treated as an empty list, so it cannot retire a live approval.
+
+Regression evidence / test-value audit:
+
+| Contract | Primary owner and regression evidence |
+| --- | --- |
+| Live rather than startup approvers | Monitor + real ingress journal: existing skipped-observer case now settles once, without agent dispatch; failed on main |
+| Gain/remove while polling | Monitor + real journal: a held row drains on restoration and client stops after removal without another Zulip poll; failed on main |
+| Removal during restoration | Public observer boundary: stop, cancelled readiness, stale hello/event/restoration suppression, re-addition and timer teardown; fake timer controls only lifecycle time, SDK client is mocked; failed on main |
+| Missing scope across starts | Monitor + real journal with controlled restoration rejection: exactly one actionable warning, no repeated observer errors, no settlement or journal loss; failed on main |
+
+Existing 24-hour receipt-age, failure/timeout/abort retention, late-restoration
+revocation, live authorization and terminal cleanup tests remain distinct owners
+of their contracts. No test-only production seam was introduced; the observer is
+called by the monitor and the restoration store by the observer. Mocked rejection
+tests prove channel handling, not real 12.10 host authorization behavior.
+
 No push, PR publication, package installation, config edit, gateway restart or live
 approval was performed by this worker. OG logs were read over SSH; live tests
 reported by Debbie provided the immutable-widget and stream-mention failures. Debbie owns publication and live-client verification. Check

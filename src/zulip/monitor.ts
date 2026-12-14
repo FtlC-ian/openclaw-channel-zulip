@@ -2860,7 +2860,9 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
     });
     await reconcile(() => zulipQuestionZformStore.restore({ cfg, accountId: account.accountId, client, hostVersion: core.version }));
     const approvalObserver = await startZulipApprovalObserver({
-      cfg, accountId: account.accountId, zulipClient: client, abortSignal: opts.abortSignal,
+      cfg, getConfig: opts.getConfig, accountId: account.accountId, zulipClient: client, abortSignal: opts.abortSignal,
+      onUnavailable: () => { approvalRestorationReady = false; },
+      onWarning: (message) => runtime.log?.(`warning: ${message}`),
       onRestored: () => {
         approvalRestorationReady = true;
         for (const id of heldApprovalReplayIds) {

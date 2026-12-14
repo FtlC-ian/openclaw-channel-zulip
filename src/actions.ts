@@ -33,6 +33,7 @@ import { presentationToZulipWidgetContent } from "./zulip/send.js";
 import { validateZulipResourceId } from "./zulip/resource-id.js";
 import { isZulipSessionTarget } from "./zulip/destination.js";
 import { prependZulipRoutingNotice, resolveZulipSendDestination } from "./zulip/routing-fallback.js";
+import { getZulipRuntime } from "./runtime.js";
 
 const providerId = "zulip";
 const MAX_STRING_LENGTH = 10000;
@@ -645,6 +646,11 @@ export const zulipMessageActions: ChannelMessageActionAdapter = {
       const { target, fallback } = await resolveZulipSendDestination({
         client, to, topic: threadId, accountId: account.accountId, config: account.config,
       });
+      if (content) {
+        const text = getZulipRuntime().channel.text;
+        const tableMode = text.resolveMarkdownTableMode({ cfg, channel: "zulip", accountId: account.accountId });
+        content = text.convertMarkdownTables(content, tableMode);
+      }
       content = prependZulipRoutingNotice(content, fallback);
       if (target.kind === "stream") {
         assertStringLength(target.stream, "stream", MAX_STRING_LENGTH);

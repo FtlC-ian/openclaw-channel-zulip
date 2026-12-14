@@ -2122,7 +2122,7 @@ describe("reaction continuation ingress", () => {
       await zulipHeartbeat.sendTyping!(target);
       await zulipHeartbeat.clearTyping!(target);
       expect(typing).toHaveBeenCalledTimes(1);
-      return {};
+      return { deliberateSilentTerminalReply: true };
     });
     state.pollResponses = [{ result: "success", events: [{ id: 1, type: "message", message }] }];
     const running = runMonitorOnce();
@@ -2156,6 +2156,7 @@ describe("reaction continuation ingress", () => {
         await new Promise((resolve) => setTimeout(resolve, 1));
         await replyOptions.onCompactionEnd?.();
         await new Promise((resolve) => setTimeout(resolve, 1));
+        return { deliberateSilentTerminalReply: true };
       },
     );
     state.pollResponses = [
@@ -2643,6 +2644,7 @@ describe("reaction continuation ingress", () => {
   });
 
   it("adds the configured success reaction after a silent turn", async () => {
+    state.core.channel.reply.dispatchReplyWithBufferedBlockDispatcher.mockResolvedValueOnce({ deliberateSilentTerminalReply: true } as any);
     state.account.config.reactions = {
       enabled: true,
       clearOnFinish: false,
@@ -2657,6 +2659,31 @@ describe("reaction continuation ingress", () => {
       messageId: "4010",
       emojiName: "check",
     });
+  });
+
+  it("warns without posting when a dispatched turn produces no visible output", async () => {
+    state.account.config.reactions = { enabled: true, clearOnFinish: false, onStart: "", onSuccess: "check", onError: "warning" };
+    state.core.channel.reply.dispatchReplyWithBufferedBlockDispatcher.mockResolvedValueOnce({ counts: { tool: 0, block: 0, final: 0 } } as any);
+    state.pollResponses = [{ result: "success", events: [{ id: 1, type: "message", message: makeChannelMessage(48100) }] }];
+    await runMonitorOnce();
+    expect(state.addZulipReaction).toHaveBeenCalledWith(state.client, { messageId: "48100", emojiName: "warning" });
+    expect(state.addZulipReaction).not.toHaveBeenCalledWith(state.client, { messageId: "48100", emojiName: "check" });
+    expect(state.sendMessageZulip).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { id: 48101, result: { deliberateSilentTerminalReply: true } },
+    { id: 48102, result: { observedReplyDelivery: true } },
+    { id: 48103, result: { noVisibleReplyFallbackDelivered: true } },
+    { id: 48104, result: { deferredToActiveRun: "followup" } },
+    { id: 48105, result: { settledReceipt: { anyVisibleDelivered: true } } },
+  ])("does not warn for a non-empty or intentionally silent host outcome: $result", async ({ id, result }) => {
+    state.account.config.reactions = { enabled: true, clearOnFinish: false, onStart: "", onSuccess: "check", onError: "warning" };
+    state.core.channel.reply.dispatchReplyWithBufferedBlockDispatcher.mockResolvedValueOnce(result as any);
+    state.pollResponses = [{ result: "success", events: [{ id: 1, type: "message", message: makeChannelMessage(id) }] }];
+    await runMonitorOnce();
+    expect(state.addZulipReaction).toHaveBeenCalledWith(state.client, { messageId: String(id), emojiName: "check" });
+    expect(state.addZulipReaction).not.toHaveBeenCalledWith(state.client, { messageId: String(id), emojiName: "warning" });
   });
 
   it("removes the placeholder before a presentation-only reply", async () => {

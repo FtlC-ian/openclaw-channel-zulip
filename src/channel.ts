@@ -483,6 +483,7 @@ export const zulipPlugin = {
       const apiKey = zulipInput.apiKey ?? zulipInput.botToken ?? input.token;
       const email = zulipInput.email;
       const baseUrl = zulipInput.httpUrl?.trim();
+      const existingAccounts = ((cfg.channels?.zulip as ZulipConfig | undefined)?.accounts ?? {}) as Record<string, ZulipAccountConfig>;
       const namedConfig = applyAccountNameToChannelSection({
         cfg,
         channelKey: "zulip",
@@ -505,7 +506,7 @@ export const zulipPlugin = {
             ...next.channels,
             zulip: {
               ...zulipSection,
-              enabled: true,
+              enabled: zulipSection.enabled ?? true,
               ...(input.useEnv
                 ? {}
                 : {
@@ -523,12 +524,12 @@ export const zulipPlugin = {
           ...next.channels,
           zulip: {
             ...zulipSection,
-            enabled: true,
+            enabled: zulipSection.enabled ?? true,
             accounts: {
               ...zulipAccounts,
               [accountId]: {
                 ...zulipAccounts[accountId],
-                enabled: true,
+                ...(existingAccounts[accountId] ? {} : { enabled: true }),
                 ...(apiKey ? { apiKey } : {}),
                 ...(email ? { email } : {}),
                 ...(baseUrl ? { url: baseUrl } : {}),

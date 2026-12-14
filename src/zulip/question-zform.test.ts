@@ -429,6 +429,42 @@ describe("ZulipQuestionZformStore resolution", () => {
     expect(mocks.resolveOption).toHaveBeenCalledOnce();
   });
 
+  it.each([
+    { text: "10 minutes" },
+    { text: "- groceries\n- laundry", html: "<ul><li>groceries</li><li>laundry</li></ul>" },
+    { text: "7" },
+    { text: "unrelated prose" },
+  ])("passes unrelated replies through after a finished zform: $text", async reply => {
+    const store = new ZulipQuestionZformStore();
+    register(store);
+    const identity = { accountId: "default", conversation: { kind: "stream" as const, stream: "debbie", topic: "deploys" },
+      senderId: "alice@example.test" };
+    try {
+      expect(await store.intercept({ cfg: {}, message: { ...identity, text: "Staging" } })).toMatchObject({ status: "answered" });
+      const message = { ...identity, ...reply };
+      expect(await store.intercept({ cfg: {}, message })).toEqual({ recognized: false });
+      expect(store.recognizes(message)).toBe(false);
+      expect(mocks.resolveOption).toHaveBeenCalledOnce();
+    } finally { store.clear(); }
+  });
+
+  it("keeps a sole finished canonical label stale but passes multiple terminal matches through", async () => {
+    const store = new ZulipQuestionZformStore();
+    const message = { accountId: "default", conversation: { kind: "stream" as const, stream: "debbie", topic: "deploys" },
+      senderId: "alice@example.test", text: "Staging" };
+    try {
+      register(store);
+      expect(await store.intercept({ cfg: {}, message })).toMatchObject({ status: "answered" });
+      expect(store.recognizes(message)).toBe(true);
+      expect(await store.intercept({ cfg: {}, message })).toMatchObject({ status: "stale" });
+      register(store, { sourceMessageId: "9002" });
+      expect(await store.intercept({ cfg: {}, message })).toMatchObject({ status: "answered" });
+      expect(await store.intercept({ cfg: {}, message })).toEqual({ recognized: false });
+      expect(store.recognizes(message)).toBe(false);
+      expect(mocks.resolveOption).toHaveBeenCalledTimes(2);
+    } finally { store.clear(); }
+  });
+
   it("consumes an expired matching fallback without resolving it", async () => {
     vi.useFakeTimers();
     try {

@@ -115,6 +115,28 @@ describe("native poll question bindings", () => {
     expect(gateway.resolveOption).not.toHaveBeenCalled();
   });
 
+  it.each([false, true])("does not let an older answered poll swallow active display ambiguity with Other=%s", async customInput => {
+    register(payload(["Same", "Production"], values, "ask_1123456789abcdef0123456789abcdef"), "9002");
+    const message = { accountId: "default", conversation, senderId: identity.email, text: "Same" };
+    expect(await store.intercept({ cfg: {}, message })).toMatchObject({ status: "answered" });
+    const input = payload(["Same", "Same"]);
+    register(customInput ? allowCustomInput(input) : input);
+    expect(await store.intercept({ cfg: {}, message })).toEqual({ recognized: false });
+    expect(store.recognizes(message)).toBe(false);
+    expect(gateway.resolveOption).toHaveBeenCalledOnce();
+    expect(await store.intercept({ cfg: {}, message: { ...message, text: "(2) Same" } })).toMatchObject({ status: "answered", optionValue: "Production" });
+  });
+
+  it("passes terminal poll ambiguity through instead of issuing a stale notice", async () => {
+    register(payload(["Staging", "Staging"]));
+    const message = { accountId: "default", conversation, senderId: identity.email, text: "1" };
+    expect(await store.intercept({ cfg: {}, message })).toMatchObject({ status: "answered" });
+    const ambiguous = { ...message, text: "Staging" };
+    expect(await store.intercept({ cfg: {}, message: ambiguous })).toEqual({ recognized: false });
+    expect(store.recognizes(ambiguous)).toBe(false);
+    expect(gateway.resolveOption).toHaveBeenCalledOnce();
+  });
+
   it.each([
     { text: "2 weeks", labels: ["2 weeks", "weeks"], options: ["2 weeks", "weeks"] },
     { text: "10 minutes", labels: ["10 minutes", "Later"], options: ["Soon", "Later"] },

@@ -731,11 +731,9 @@ export class ZulipQuestionZformStore {
       return true;
     }
     const selection = parseFallbackSelection(message);
-    const matches = selection ? this.fallbackBindings(message)
-      .map(binding => ({ binding, resolution: resolveFallbackOption(binding, selection) }))
-      .filter(({ resolution }) => resolution.kind !== "none" && !(resolution.kind === "ambiguous" && resolution.allowText)) : [];
-    const active = matches.filter(({ binding }) => !binding.terminal && binding.expiresAt > Date.now());
-    if (active.length === 0) return matches.length > 0;
+    if (!selection) return false;
+    const { activeMatches: active, terminalMatches } = this.fallbackMatches(message, selection);
+    if (active.length === 0) return terminalMatches.length === 1;
     return !(active.length > 1 && active.every(({ binding, resolution }) => binding.poll && resolution.kind === "match"));
   }
 
@@ -947,14 +945,7 @@ export class ZulipQuestionZformStore {
       return { recognized: false };
     }
 
-    const identityBindings = this.fallbackBindings(params.message);
-    const now = Date.now();
-    const activeBindings = identityBindings.filter(
-      (binding) => !binding.terminal && binding.expiresAt > now,
-    );
-    const activeMatches = activeBindings
-      .map((binding) => ({ binding, resolution: resolveFallbackOption(binding, selection) }))
-      .filter(({ resolution }) => resolution.kind !== "none" && !(resolution.kind === "ambiguous" && resolution.allowText));
+    const { activeMatches, terminalMatches } = this.fallbackMatches(params.message, selection);
     if (activeMatches.length > 1) {
       if (activeMatches.every(({ binding, resolution }) => binding.poll && resolution.kind === "match")) return { recognized: false };
       return {
@@ -964,18 +955,8 @@ export class ZulipQuestionZformStore {
       };
     }
     if (activeMatches.length === 0) {
-      const terminalMatches = identityBindings
-        .filter((binding) => binding.terminal || binding.expiresAt <= now)
-        .filter(binding => {
-          const resolution = resolveFallbackOption(binding, selection);
-          return resolution.kind !== "none" && !(resolution.kind === "ambiguous" && resolution.allowText);
-        });
-      if (terminalMatches.length > 0) {
-        for (const binding of terminalMatches) {
-          if (!binding.terminal) {
-            this.markTerminal(binding);
-          }
-        }
+      if (terminalMatches.length === 1) {
+        this.markTerminal(terminalMatches[0]!.binding);
         return { recognized: true, status: "stale", feedback: "That question is no longer active." };
       }
       return { recognized: false };
@@ -1041,6 +1022,19 @@ export class ZulipQuestionZformStore {
       params.logDebug?.(`zulip: ask_user fallback resolution failed: ${String(error)}`);
       return { recognized: true, status: "rejected", feedback: "That question answer could not be submitted." };
     }
+  }
+
+  private fallbackMatches(message: ZulipQuestionControlMessage, selection: FallbackSelection) {
+    const now = Date.now();
+    const matches = this.fallbackBindings(message)
+      .map(binding => ({ binding, resolution: resolveFallbackOption(binding, selection) }));
+    const active = matches.filter(({ binding }) => !binding.terminal && binding.expiresAt > now);
+    return {
+      activeMatches: active.filter(({ resolution }) => resolution.kind !== "none" && !(resolution.kind === "ambiguous" && resolution.allowText)),
+      terminalMatches: active.some(({ resolution }) => resolution.kind !== "none") ? [] : matches.filter(
+        ({ binding, resolution }) => (binding.terminal || binding.expiresAt <= now) && resolution.kind === "match",
+      ),
+    };
   }
 
   clear(): void {

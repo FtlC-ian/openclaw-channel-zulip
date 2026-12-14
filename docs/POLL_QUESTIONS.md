@@ -1,5 +1,209 @@
 # Phase 1 native poll questions
 
+### Small-bug verification receipt (#161 / #157 / #165 / #159)
+
+Base `d7b2711482338cedf8c6ebe4af85263ac276daac`, new regressions with unchanged
+production and the original pump helper: **12 failed, 3 passed, 437 skipped**
+(exit 1). #161's fresh/resumed/replacement cases reported false before polling;
+#157 rejected after its final timer made the predicate true; #165's six unsafe
+cases passed through despite the actual SDK parser selecting a declared option;
+#159 sent all twenty queued retry headings instead of only the latest pending
+heading. The three ordinary-text parser cases already passed. Fixed focused
+run: **15 passed, 437 skipped**. Logs in task TMPDIR:
+`zulip-bugs-a-base-red.log`, `zulip-bugs-a-regressions-green.log`.
+
+Full verification: **42 Vitest files / 1,360 tests**, **15 Node script tests**,
+TypeScript/build, manifest consistency, **36 public SDK specifiers**, and
+`git diff --check` passed. Logs: `zulip-bugs-a-full.log` and
+`zulip-bugs-a-build.log`. All commands used
+`TMPDIR=/Volumes/WorkingSpace/openclaw/tmp`; dependencies were a `cp -cR` copy
+from the assigned #168 worktree. No installs, pushes, comments or reviewer
+requests. `test-value-audit` was not available in skill search; the manual
+ownership ledgers here record contracts, overlap, production callers and gaps.
+
+#161 is owned by monitor queue registration/resume/replacement and successful
+poll response status patches; existing error/backoff/disconnect code is
+unchanged. #157 is test-only: its fake-clock boundary case checks the actual
+shared pump helper with a final timer advance, not a copied implementation.
+No approval/reaction replay code changed. Independent review and live smoke
+remain parent-owned.
+
+## Bounded heading edits (#159)
+
+Poll edits retain one bounded HTTP operation in flight and one latest pending
+heading. Repeated failed settlements replace that pending heading rather than
+extending a promise chain; a terminal update replaces any pending retry guidance.
+Existing terminal/resolving guards in finalization, expiry and failed settlement
+prevent later nonterminal updates. The drain clears its running marker in the
+same continuation that observes an empty pending slot. Settlement still does
+not await edits, and the existing 10-second edit deadline/logging is unchanged.
+
+Regression ownership: public vote → failed/accepted settlement → actual HTTP
+edit requests. Twenty failed submissions against a blocked edit produce only
+one subsequent retry or terminal edit, with concurrency capped at one. The
+retry case then proves a new terminal edit can drain after the queue becomes
+idle; the terminal case proves late finalization cannot enqueue retry/Cancelled
+after Answered. Existing completion/deadline ordering fixtures independently
+retain timeout and final visible heading coverage. No helper-only test seam or
+new lifecycle/public API is introduced; production update callers are the
+existing timer, settlement and finalizer paths.
+
+## Typed-choice pass-through guard (#165)
+
+Structural boundary: the monitor supplies normalized `bodyText` to core, which
+owns the session's pending question. Local choices still use original raw text
+and HTML; the reinterpretation guard uses that exact core-bound text, including
+onchar prefix and mention removal. The public question SDK has no pending-question
+reader. The store checks bindings for the same authorized sender, account and
+conversation only while core may still own the question: an open, unexpired
+binding, or one closed locally by expiry/refused settlement without core
+finalization. A separate in-memory `coreFinalized` flag records every Gateway
+finalizer callback, successful settlement and already-terminal settlement, even
+when the binding was already closed locally. Core-finalized bindings never add
+reinterpretation holds. The established stale-selection path remains separate:
+a sole exact canonical label or valid numeric selection of a finished question
+with nothing active receives the stale notice; multiple terminal matches pass
+through. Explicit stale controls remain consumed.
+
+A bare in-range integer or canonical option text that would otherwise pass
+through is held with rephrase/number/tap guidance, not submitted to a possibly
+different question. Each binding emits at most one such notice every 60 seconds;
+later unsafe replies remain held silently, without a timer or extra map. Ordinary
+prose, `10 minutes` (unless itself a declared choice), display-only collisions and
+bullet lists still pass through, as does all ordinary text with no bindings.
+A unique valid local selection retains its existing path. Local expiry alone
+does not prove core has settled: core's timeout can exceed the plugin's local
+TTL. Locally expired bindings may therefore hold replies until core finalizes
+or the existing 24-hour terminal retention prunes the binding. The retention
+timer removes it without requiring a new registration; registration pruning
+can also remove expired bindings. Neither retention nor local expiry proves
+core has settled. External expiry/finalize releases reinterpretation holds,
+while the separate stale-selection rules above still apply.
+
+Read-only inspection of installed core's
+`gateway-question-DkyPO7Kh.mjs:9` confirms integer-index precedence followed by
+exact option values and eligible case-insensitive labels. The pinned SDK's
+`gateway-question-D6Akq99v.mjs:245` likewise checks indices then labels. The
+regression imports the actual pinned bundle's `buildAgentHarnessUserInputAnswers`
+export (not a copied parser), demonstrating both declared-choice reinterpretation
+and unchanged ordinary Other text. Production does not import private bundles.
+
+Test-value ledger: store `recognizes`/`intercept` owns six unsafe combinations
+(multiple polls, out-of-range HTML, locally expired number, rejected zform plus
+live display collision, locally expired out-of-range HTML and locally expired
+index disagreement). The real pinned-parser assertions remain. Three real-parser
+ordinary-text cases independently preserve the #163/#168 contract. Existing
+external-expiry fixtures release poll text; settled duplicates preserve the
+stale-selection path for poll and zform. Local-expiry/refused-settlement cases separately prove that a subsequent
+core finalizer releases the hold. No-binding cases retain the empty-store rule.
+The monitor ingress boundary owns normalized `> 2` onchar protection and actual
+notice sends at 0, 59,999 and 60,000 ms; a bare `2` variant independently catches
+the cooldown regression without the normalization bug masking it. Existing
+monitor expiry fixtures own actual ordinary dispatch, not just recognition.
+
+Cycle 2 fail-before against unchanged production at `825eefeb6757442015a02a5c404092cfb5803e78`:
+**6 failed, 3 passed, 445 skipped** (2 files; exit 1). Core-finalized canonical
+ambiguity and bare numbers were still held; two external-expiry ingress cases
+never built context; onchar `> 2` built context unexpectedly; bare `2` sent two
+notices instead of one inside the cooldown. Log: task TMPDIR
+`zulip170-cycle2-red.log`. Final full verification: **42 Vitest files / 1,368
+tests passed**, **15 script tests passed**, build/TypeScript, manifest and
+**36 SDK specifiers** passed; `git diff --check` passed. Logs:
+`zulip170-cycle2-full.log`, `zulip170-cycle2-build.log` under
+`/Volumes/WorkingSpace/openclaw/tmp`, used as `TMPDIR` throughout.
+
+`test-value-audit` search/read was attempted but the skill remains unavailable;
+the ownership ledger above is the manual gate. Production caller/reference
+searches covered message/result types, `recognizes`/`intercept`, send registration,
+restore, finalizer, local expiry and both settlement paths. Optional `coreText`
+and `suppressFeedback` are consumed by the production monitor; there is no new
+test-only seam, dependency, durable schema or approval change. No #161, #157 or
+#159 production behavior changed. SDK doubles prove plugin settlement requests;
+the imported parser proves real core reinterpretation, not live settlement.
+Independent review and live Zulip/Gateway smoke remain parent-owned. No push,
+external comment or reviewer request was made in this local-only cycle.
+
+### Cycle 3 stale handling and declined-control admission
+
+Fallback matching again includes core-finalized bindings, exactly as before
+cycle 2; only `coreCouldSelect` excludes them. The two zform stale-selection
+tests are restored to their `d7b2711` assertions, as is the overlapping poll
+answered-duplicate assertion. When question interception declines after durable
+admission, monitor reruns ordinary mention/onchar gates without the question
+exemption and computes dispatch mention metadata from ordinary controls only.
+Actual ordinary control-command exemptions are preserved.
+
+Test-value ledger for this cycle:
+
+| Contract / credible regression | Primary owner and overlap disposition | Evidence |
+| --- | --- | --- |
+| Finished duplicate selections stay stale; multiple terminal matches pass through | Restored zform store fixtures own fallback semantics; restored poll fixture independently covers successful native-vote settlement before a typed duplicate | Both zform fixtures fail against `89dbaf8` production, then pass |
+| Finalization during admission cannot leak a question-only gate exemption into dispatch | Monitor ingress fixture uses real store registration/finalizer and durable queue admission; mention and onchar variants prove distinct gates, declined interception, no SDK settlement and no context/dispatch | Both variants fail before fix with one unexpected context call each, then pass |
+| Local expiry may hold until the existing terminal-retention timer removes the binding | Poll store fake-clock fixture proves hold through 24 h minus 1 ms, release at 24 h, and no settlement, without clearing or registering another binding | Passes unchanged production and final code; existing core-finalizer fixture separately owns early release |
+
+Fail-before against `89dbaf8c86aa3f6b1dbfcdc299f6c6551d40df6d`:
+**4 failed, 1 passed, 528 skipped** across 3 files (exit 1). Two stale fixtures
+received unrecognized instead of stale/recognized; both monitor variants built
+context once instead of dropping. The passing case is the retention proof.
+Log: `/Volumes/WorkingSpace/openclaw/tmp/zulip170-cycle3-red.log`.
+Final verification: **42 Vitest files / 1,373 tests passed**, **15 script tests
+passed**, build/TypeScript, manifest and **36 SDK specifiers** passed;
+`git diff --check` passed. Logs: `zulip170-cycle3-full.log` and
+`zulip170-cycle3-build.log` in that same TMPDIR.
+
+Production reference checks confirm monitor is the caller of
+`recognizes`/`intercept`; registration, finalization and retention reuse existing
+store APIs. No new test-only seam, public API, schema or dependency was added.
+The `test-value-audit` skill search and exact read were attempted; the skill is
+unavailable to this agent, so this ledger records the manual gate. SDK mocks
+prove plugin requests/handling, not live core or network settlement. No live
+Zulip smoke, push, external comment or reviewer request was performed.
+
+### Cycle 2 supplemental whitespace finding
+
+`coreCouldSelect` now trims canonical option values before case-folding, matching
+the existing local-choice comparisons and durable option hashes. The remaining
+canonical comparisons in `resolveFallbackOption`, binding validation, button
+mapping and durable hashing already use `trim().toLowerCase()`; displayed poll
+options are already whitespace-normalized by poll rendering. No second raw
+canonical comparison was found in the hold logic.
+
+Exact SDK evidence matters here: pinned 2026.9.6
+`gateway-question-D6Akq99v.mjs:245-253` trims the **reply**, gives numeric indices
+precedence, then compares labels case-insensitively **without trimming labels in
+that function**. Model-authored labels are trimmed earlier by
+`ask-user-tool-normalization-2WsyzPxb.mjs:20`. If raw padded labels reach the
+parser with Other enabled, it returns the trimmed reply; the real Gateway
+`question-manager-qGFSWUta.mjs:251-255` then compares both label and reply trimmed
+and returns the original canonical label. Thus a raw padded label can still be
+selected downstream, even though the parser alone treated it as Other text.
+Installed 2026.12.8 has the same reply trimming/index-first/label case-folding
+behavior in `gateway-question-DkyPO7Kh.mjs:9`, plus exact option-value matching
+and label eligibility restrictions for Other with explicit values. Its
+`question-manager-DrmUh1ux.mjs:3` likewise trims ordinary labels/replies during
+canonicalization. The guard deliberately covers that downstream selection, not
+just the parser's label comparison; it does not alter settlement values.
+
+Manual test-value gate (audit skill read again returned unavailable): the store
+entry-point regression owns leading- and trailing-whitespace canonical values
+after local expiry, where local matching no longer intercepts. It imports the
+real pinned parser **and** QuestionManager, asserting trimmed parser output and
+the manager's public request/resolve result containing the original padded
+canonical label, then proves the plugin holds that same reply without a Gateway
+write. This is distinct from the existing unpadded real-parser cases and uses no
+copied normalization or new production seam. It proves real SDK interpretation
+and plugin handling, not live Gateway transport/session resumption.
+
+Fail-before on unchanged production at `fb91fc0d54fef479fdaacc904054184209d6f709`:
+**2 failed / 137 skipped** (1 file, exit 1); both SDK pipelines selected the
+padded choice, but plugin recognition returned false. Log:
+`zulip170-cycle2-whitespace-red.log`. Final verification: **42 Vitest files /
+1,370 tests passed**, **15 script tests passed**, build/TypeScript, manifest,
+**36 SDK specifiers**, and `git diff --check` passed. Logs:
+`zulip170-cycle2-whitespace-{full,build}.log` in task TMPDIR. This is an additional
+local commit on top of `fb91fc0`, not a history rewrite; no push, external
+comment or reviewer request.
+
 ## Clean typed answers and mobile hint (#168)
 
 Structural constraints: the monitor owns context enrichment; Gateway/core owns

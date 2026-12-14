@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { readdir } from "node:fs/promises";
 import type { MessagePresentation } from "../sdk.js";
 import { createZulipClient, type ZulipEvent, type ZulipMessage } from "./client.js";
 import { durableBindings } from "./durable-bindings.js";
@@ -79,6 +80,122 @@ async function answer(vote = event(), accountId = "default") {
 }
 
 describe("native poll question bindings", () => {
+  it.each(["multiple", "ordered", "expired", "terminal-zform", "expired-ordered", "expired-disagreement"])("holds unsafe core-parser pass-through: %s", async mode => {
+    const input = payload();
+    if (mode === "terminal-zform") {
+      const preparation = store.prepare(input, "zform")!;
+      store.register({ preparation, accountId: "default", conversation, authorizedSenderId: identity.email,
+        sourceMessageId: "9002", sourceText: "Question", client });
+      // Core can still own the pending question after a refused channel answer.
+      gateway.resolveOption.mockResolvedValueOnce({ status: "denied" });
+      await store.intercept({ cfg: {}, message: { accountId: "default", conversation, senderId: identity.email,
+        text: `ocq1:${preparation.nonce}:0` } });
+      register(payload(["Staging", "Staging"], ["One", "Two"], "ask_1123456789abcdef0123456789abcdef"));
+    } else {
+      if (mode.startsWith("expired")) vi.useFakeTimers();
+      register(input);
+      if (mode.startsWith("expired")) {
+        await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
+      }
+      if (mode === "multiple") register(payload(values, values, "ask_1123456789abcdef0123456789abcdef"), "9002");
+    }
+    const text = mode === "multiple" || mode === "expired" ? "2" : "Staging";
+    const message = { accountId: "default", conversation, senderId: identity.email, text,
+      ...(mode.includes("ordered") || mode === "expired-disagreement"
+        ? { html: `<ol start="${mode === "expired-disagreement" ? 2 : 10}"><li>Staging</li></ol>` } : {}) };
+    const dist = new URL("../../node_modules/openclaw/dist/", import.meta.url);
+    const bundle = (await readdir(dist)).find(name => /^gateway-question-[A-Za-z0-9_-]+\.mjs$/u.test(name) && !name.includes("dispatch"))!;
+    const core = await import(/* @vite-ignore */ new URL(bundle, dist).href);
+    expect(core.c([{ id: "q", options: values.map(label => ({ label })), isOther: true }], text))
+      .toEqual({ answers: { q: { answers: [text === "2" ? "Production" : "Staging"] } } });
+    gateway.resolveOption.mockClear();
+    expect(store.recognizes(message)).toBe(true);
+    expect(await store.intercept({ cfg: {}, message })).toMatchObject({ recognized: true, feedback: expect.stringMatching(/rephrase|number|tap/iu) });
+    expect(gateway.resolveOption).not.toHaveBeenCalled();
+  });
+
+  it.each([" Staging", "Staging "])("holds a whitespace-padded canonical choice accepted by the real SDK: %j", async label => {
+    vi.useFakeTimers();
+    register(payload([label, "Production"], [label, "Production"]));
+    await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
+    const dist = new URL("../../node_modules/openclaw/dist/", import.meta.url);
+    const bundles = await readdir(dist);
+    const parserBundle = bundles.find(name => /^gateway-question-[A-Za-z0-9_-]+\.mjs$/u.test(name) && !name.includes("dispatch"))!;
+    const managerBundle = bundles.find(name => /^question-manager-[A-Za-z0-9_-]+\.mjs$/u.test(name))!;
+    const core = await import(/* @vite-ignore */ new URL(parserBundle, dist).href);
+    const { t: QuestionManager } = await import(/* @vite-ignore */ new URL(managerBundle, dist).href);
+    const options = [label, "Production"].map(label => ({ label }));
+    const parsed = core.c([{ id: "q", options, isOther: true }], "  Staging  ");
+    expect(parsed).toEqual({ answers: { q: { answers: ["Staging"] } } });
+    const manager = new QuestionManager();
+    try {
+      manager.request({ id: questionId, questions: [{ questionId: "q", options, isOther: true }], timeoutMs: 60_000 });
+      expect(manager.resolve(questionId, { answers: { q: parsed.answers.q.answers } })).toEqual({
+        status: "answered", answers: { answers: { q: [label] } },
+      });
+    } finally { manager.close(); await manager.drain(); }
+    const message = { accountId: "default", conversation, senderId: identity.email, text: "  Staging  " };
+    expect(store.recognizes(message)).toBe(true);
+    expect(await store.intercept({ cfg: {}, message })).toMatchObject({
+      status: "rejected", feedback: expect.stringMatching(/rephrase/iu),
+    });
+    expect(gateway.resolveOption).not.toHaveBeenCalled();
+  });
+
+  it.each(["local expiry", "refused settlement"])("releases a locally closed binding only after core finalizes: %s", async reason => {
+    vi.useFakeTimers();
+    const preparation = register();
+    if (reason === "local expiry") await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
+    else {
+      gateway.resolveOption.mockResolvedValueOnce({ status: "denied" });
+      await store.intercept({ cfg: {}, message: { accountId: "default", conversation, senderId: identity.email,
+        text: `ocq1:${preparation.nonce}:0` } });
+    }
+    const message = { accountId: "default", conversation, senderId: identity.email, text: "Staging",
+      html: '<ol start="10"><li>Staging</li></ol>' };
+    expect(store.recognizes(message)).toBe(true);
+    expect(await store.intercept({ cfg: {}, message })).toMatchObject({ status: "rejected" });
+    await gateway.registerChannelDelivery.mock.calls[0][0].finalize("Answered");
+    expect(store.recognizes(message)).toBe(false);
+    expect(await store.intercept({ cfg: {}, message })).toEqual({ recognized: false });
+  });
+
+  it("ends a locally expired binding's hold when terminal retention prunes it", async () => {
+    vi.useFakeTimers();
+    register();
+    await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
+    const message = { accountId: "default", conversation, senderId: identity.email, text: "2" };
+    expect(store.recognizes(message)).toBe(true);
+    expect(await store.intercept({ cfg: {}, message })).toMatchObject({ status: "rejected" });
+    await vi.advanceTimersByTimeAsync(24 * 60 * 60 * 1000 - 1);
+    expect(store.recognizes(message)).toBe(true);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(store.recognizes(message)).toBe(false);
+    expect(await store.intercept({ cfg: {}, message })).toEqual({ recognized: false });
+    expect(gateway.resolveOption).not.toHaveBeenCalled();
+  });
+
+  it.each(["2", "Staging", "10 minutes", "- Staging\n- Production"])("passes all text without bindings: %s", async text => {
+    const message = { accountId: "default", conversation, senderId: identity.email, text };
+    expect(store.recognizes(message)).toBe(false);
+    expect(await store.intercept({ cfg: {}, message })).toEqual({ recognized: false });
+    expect(gateway.resolveOption).not.toHaveBeenCalled();
+  });
+
+  it.each(["10 minutes", "I prefer somewhere else", "Staging\nProduction"])("passes ordinary text that core cannot turn into a declared choice: %s", async text => {
+    register();
+    const dist = new URL("../../node_modules/openclaw/dist/", import.meta.url);
+    const bundle = (await readdir(dist)).find(name => /^gateway-question-[A-Za-z0-9_-]+\.mjs$/u.test(name) && !name.includes("dispatch"))!;
+    const core = await import(/* @vite-ignore */ new URL(bundle, dist).href);
+    expect(core.c([{ id: "q", options: values.map(label => ({ label })), isOther: true }], text))
+      .toEqual({ answers: { q: { answers: [text] } } });
+    const message = { accountId: "default", conversation, senderId: identity.email, text,
+      ...(text.includes("\n") ? { html: "<ul><li>Staging</li><li>Production</li></ul>" } : {}) };
+    expect(store.recognizes(message)).toBe(false);
+    expect(await store.intercept({ cfg: {}, message })).toEqual({ recognized: false });
+    expect(gateway.resolveOption).not.toHaveBeenCalled();
+  });
+
   it.each([false, true])("hints at custom replies only when permitted: %s", customInput => {
     const input = payload();
     if (customInput) allowCustomInput(input);
@@ -151,7 +268,7 @@ describe("native poll question bindings", () => {
     expect(await store.intercept({ cfg: {}, message: { ...message, text: "(2) Same" } })).toMatchObject({ status: "answered", optionValue: "Production" });
   });
 
-  it("passes terminal poll ambiguity through instead of issuing a stale notice", async () => {
+  it("releases core-finalized canonical ambiguity", async () => {
     register(payload(["Staging", "Staging"]));
     const message = { accountId: "default", conversation, senderId: identity.email, text: "1" };
     expect(await store.intercept({ cfg: {}, message })).toMatchObject({ status: "answered" });
@@ -207,12 +324,12 @@ describe("native poll question bindings", () => {
     expect(gateway.resolveOption).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ questionId, optionValue: "Staging" }));
   });
 
-  it("passes a number through when it would select options on two open polls", async () => {
+  it("holds a number when it would select options on two open polls", async () => {
     register(payload(values, values, "ask_1123456789abcdef0123456789abcdef"), "9002");
     register();
     const message = { accountId: "default", conversation, senderId: identity.email, text: "2" };
-    expect(await store.intercept({ cfg: {}, message })).toEqual({ recognized: false });
-    expect(store.recognizes(message)).toBe(false);
+    expect(await store.intercept({ cfg: {}, message })).toMatchObject({ status: "rejected" });
+    expect(store.recognizes(message)).toBe(true);
     expect(gateway.resolveOption).not.toHaveBeenCalled();
   });
 
@@ -540,6 +657,46 @@ describe("native poll question bindings", () => {
     expect(heading).toBe("Answered: Production by Alice");
   });
 
+  it.each(["retry", "terminal"])("coalesces repeated failed settlements behind a slow edit to the latest %s heading", async mode => {
+    vi.useFakeTimers();
+    register();
+    const original = fetchImpl.getMockImplementation()!;
+    let finish!: () => void;
+    const sent: string[] = [];
+    let inFlight = 0;
+    let maximumInFlight = 0;
+    fetchImpl.mockImplementation(async (url, init) => {
+      if (!String(url).endsWith("/submessage")) return original(url, init);
+      maximumInFlight = Math.max(maximumInFlight, ++inFlight);
+      const question = JSON.parse(new URLSearchParams(init?.body as URLSearchParams).get("content")!).question;
+      sent.push(question);
+      if (sent.length === 1) await new Promise<void>(resolve => { finish = resolve; });
+      inFlight--;
+      return Response.json({ result: "success" });
+    });
+    for (let attempt = 0; attempt < 20; attempt++) {
+      gateway.resolveOption.mockRejectedValueOnce(new Error("network unavailable"));
+      await expect(answer()).rejects.toThrow("network unavailable");
+    }
+    expect(sent).toEqual(["Couldn't submit - tap again or reply in text"]);
+    if (mode === "terminal") {
+      expect(await answer()).toMatchObject({ status: "answered" });
+      await gateway.registerChannelDelivery.mock.calls[0][0].finalize("Cancelled");
+    }
+    finish();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sent).toEqual(["Couldn't submit - tap again or reply in text", mode === "terminal"
+      ? "Answered: Production by Alice" : "Couldn't submit - tap again or reply in text"]);
+    if (mode === "retry") {
+      expect(await answer()).toMatchObject({ status: "answered" });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sent.at(-1)).toBe("Answered: Production by Alice");
+      expect(sent).toHaveLength(3);
+    }
+    expect(maximumInFlight).toBe(1);
+    expect(gateway.resolveOption).toHaveBeenCalledTimes(21);
+  });
+
   it("does not wait for a stalled terminal edit after successful settlement", async () => {
     vi.useFakeTimers();
     register();
@@ -727,15 +884,15 @@ describe("native poll question bindings", () => {
     await vi.waitFor(() => expect(log).toHaveBeenCalledWith(expect.stringContaining("unable to edit poll question 9001")));
   });
 
-  it.each(["2", "Production"])("edits expiry once, ignores votes and releases expired text %s", async text => {
+  it.each(["2", "Production"])("edits expiry once, ignores votes and holds unsafe expired text %s", async text => {
     vi.useFakeTimers();
     register();
     await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
     expect(edits).toEqual([{ type: "question", question: "Expired: reply in text to answer" }]);
     await answer();
     const message = { accountId: "default", conversation, senderId: identity.email, text };
-    expect(store.recognizes(message)).toBe(false);
-    expect(await store.intercept({ cfg: {}, message })).toEqual({ recognized: false });
+    expect(store.recognizes(message)).toBe(true);
+    expect(await store.intercept({ cfg: {}, message })).toMatchObject({ status: "rejected" });
     expect(gateway.resolveOption).not.toHaveBeenCalled();
     expect(edits).toHaveLength(1);
   });

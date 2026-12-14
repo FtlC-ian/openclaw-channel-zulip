@@ -633,10 +633,61 @@ async function pumpUntil(predicate: () => boolean | Promise<boolean>, timeoutMs 
     if (await predicate()) return;
     await vi.advanceTimersByTimeAsync(250);
   } while (performance.now() < deadline);
+  if (await predicate()) return;
   throw new Error("synthetic monitor did not reach the expected boundary");
 }
 
 describe("monitorZulipProvider", () => {
+  it("pumpUntil accepts a predicate satisfied by the last timer advance", async () => {
+    vi.useFakeTimers();
+    let ready = false;
+    setTimeout(() => { ready = true; }, 250);
+    await expect(pumpUntil(() => ready, 0)).resolves.toBeUndefined();
+  });
+
+  it.each([false, true])("reports connected before polling a %s resumed queue and after an empty poll", async resumed => {
+    vi.stubEnv("OPENCLAW_ALLOW_MULTI_GATEWAY", "");
+    enableDurableInboundJournal();
+    if (resumed) {
+      const { openZulipQueueCheckpoint } = await import("./queue-checkpoint.js");
+      const { fingerprintZulipQueueRegistration } = await import("./client.js");
+      await openZulipQueueCheckpoint(state.core.state, "default")!.save({ version: 1,
+        realmOrigin: new URL(state.account.baseUrl).origin, botUserId: "999",
+        registrationFingerprint: fingerprintZulipQueueRegistration({ eventTypes: ["message", "reaction"] }),
+        queueId: "healthy-saved", lastEventId: 0 });
+    }
+    const statusSink = vi.fn();
+    const controller = new AbortController();
+    let connectedBeforePoll = false;
+    getZulipEventsWithRetryMock.mockImplementationOnce(async () => {
+      connectedBeforePoll = statusSink.mock.calls.some(([patch]) => patch.connected === true);
+      statusSink.mockClear();
+      controller.abort();
+      return { result: "success", events: [] };
+    });
+    await runMonitorOnce(controller, undefined, { statusSink });
+    expect(connectedBeforePoll).toBe(true);
+    expect(statusSink).toHaveBeenCalledWith({ connected: true, lastConnectedAt: expect.any(Number) });
+    expect(registerZulipQueueMock).toHaveBeenCalledTimes(resumed ? 0 : 1);
+  });
+
+  it("reports connected after replacing an expired queue before polling it", async () => {
+    const controller = new AbortController();
+    const statusSink = vi.fn();
+    let connectedBeforeReplacementPoll = false;
+    getZulipEventsWithRetryMock.mockImplementationOnce(async () => {
+      statusSink.mockClear();
+      return { result: "error", code: "BAD_EVENT_QUEUE_ID", events: [] };
+    }).mockImplementationOnce(async () => {
+      connectedBeforeReplacementPoll = statusSink.mock.calls.some(([patch]) => patch.connected === true);
+      controller.abort();
+      return { result: "success", events: [] };
+    });
+    await runMonitorOnce(controller, undefined, { statusSink });
+    expect(connectedBeforeReplacementPoll).toBe(true);
+    expect(registerZulipQueueMock).toHaveBeenCalledTimes(2);
+  });
+
   it("keeps polling reactions and new messages while five dispatches wait for approval", async () => {
     vi.useFakeTimers();
     enableDurableInboundJournal();
@@ -2983,6 +3034,49 @@ describe("reaction continuation ingress", () => {
     expect(state.core.channel.reply.dispatchReplyWithBufferedBlockDispatcher).not.toHaveBeenCalled();
   });
 
+  it.each(["mention", "onchar"])("regates a declined question reply after core finalizes during admission: %s", async gate => {
+    enableDurableInboundJournal();
+    state.core.channel.commands.shouldHandleTextCommands.mockReturnValue(true);
+    const { zulipQuestionZformStore: store } = await import("./question-zform.js");
+    store.clear();
+    questionRuntimeMocks.registerChannelDelivery.mockClear();
+    questionRuntimeMocks.resolveOption.mockClear();
+    const sender = "user8@zlp.pubnerd.app";
+    state.account.config.allowFrom = [sender];
+    state.account.config.groupAllowFrom = [sender];
+    state.account.requireMention = gate === "mention";
+    if (gate === "onchar") state.account.chatmode = "onchar";
+    state.core.channel.groups.resolveRequireMention.mockImplementation(({ requireMentionOverride }) => requireMentionOverride);
+    const questionId = "ask_0123456789abcdef0123456789abcdef";
+    const preparation = store.prepare({ channelData: { askUser: { questionId, optionValues: ["Staging", "Production"] } },
+      presentation: { blocks: [{ type: "buttons", buttons: ["Staging", "Production"].map(optionValue => ({
+        label: optionValue, action: { type: "question", questionId, optionValue },
+      })) }] } }, "poll")!;
+    store.register({ preparation, accountId: "default", client: state.client,
+      conversation: { kind: "stream", stream: "4", topic: "zulip-plugin-pr" },
+      authorizedSenderId: sender, sourceMessageId: "9100", sourceText: preparation.pollContent! });
+    const queue = state.core.state.openChannelIngressQueue({ accountId: "default" });
+    const enqueue = queue.enqueue.getMockImplementation()!;
+    queue.enqueue.mockImplementationOnce(async (...args: any[]) => {
+      await questionRuntimeMocks.registerChannelDelivery.mock.calls[0][0].finalize("Expired");
+      return enqueue(...args);
+    });
+    const intercept = vi.spyOn(store, "intercept");
+    try {
+      state.pollResponses = [{ result: "success", events: [{ id: 1, type: "message",
+        message: { ...makeChannelMessage(++state.nextQuestionMessageId), content: "2", flags: [] } }] }];
+      await runMonitorOnce();
+      expect(queue.enqueue).toHaveBeenCalledOnce();
+      expect(intercept).toHaveResolvedWith({ recognized: false });
+      expect(questionRuntimeMocks.resolveOption).not.toHaveBeenCalled();
+      expect(state.core.channel.inbound.buildContext).not.toHaveBeenCalled();
+      expect(state.core.channel.reply.dispatchReplyWithBufferedBlockDispatcher).not.toHaveBeenCalled();
+    } finally {
+      intercept.mockRestore();
+      store.clear();
+    }
+  });
+
   describe.each(["native", "mobile", "poll", "poll-added"] as const)("real outbound to inbound %s question controls", (form) => {
     it.each([
       { policy: "allowed stream", dm: false, allowed: true },
@@ -3159,7 +3253,7 @@ describe("reaction continuation ingress", () => {
     { content: "Something else", expired: true },
     { content: "Something else", expired: false },
     { content: "Other", expired: false },
-  ])("dispatches poll free text or expired answers: $content / expired=$expired", async ({ content, expired }) => {
+  ])("dispatches ordinary poll text after core expiry: $content / expired=$expired", async ({ content, expired }) => {
     const { zulipQuestionZformStore: store } = await import("./question-zform.js");
     store.clear();
     questionRuntimeMocks.resolveOption.mockClear();
@@ -3188,6 +3282,41 @@ describe("reaction continuation ingress", () => {
     } finally {
       store.clear();
     }
+  });
+
+  it.each(["> 2", "2"])("holds unsafe choices and throttles notices for 60 seconds: %s", async content => {
+    const { zulipQuestionZformStore: store } = await import("./question-zform.js");
+    store.clear();
+    questionRuntimeMocks.resolveOption.mockClear();
+    const sender = "user8@zlp.pubnerd.app";
+    state.account.config.allowFrom = [sender];
+    state.account.config.groupAllowFrom = [sender];
+    state.account.chatmode = "onchar";
+    const clock = vi.spyOn(Date, "now");
+    let now = Date.now();
+    clock.mockImplementation(() => now);
+    for (const questionId of ["ask_0123456789abcdef0123456789abcdef", "ask_1123456789abcdef0123456789abcdef"]) {
+      const preparation = store.prepare({ channelData: { askUser: { questionId, optionValues: ["Staging", "Production"] } },
+        presentation: { blocks: [{ type: "buttons", buttons: ["Staging", "Production"].map(optionValue => ({
+          label: optionValue, action: { type: "question", questionId, optionValue },
+        })) }] } }, "poll")!;
+      store.register({ preparation, accountId: "default", client: state.client,
+        conversation: { kind: "stream", stream: "4", topic: "zulip-plugin-pr" },
+        authorizedSenderId: sender, sourceMessageId: questionId, sourceText: preparation.pollContent! });
+    }
+    try {
+      for (const [index, elapsed] of [0, 59_999, 1].entries()) {
+        now += elapsed;
+        state.pollResponses = [{ result: "success", events: [{ id: index + 1, type: "message",
+          message: { ...makeChannelMessage(++state.nextQuestionMessageId), content } }] }];
+        await runMonitorOnce();
+        expect(state.core.channel.inbound.buildContext).not.toHaveBeenCalled();
+        expect(state.core.channel.reply.dispatchReplyWithBufferedBlockDispatcher).not.toHaveBeenCalled();
+        expect(questionRuntimeMocks.resolveOption).not.toHaveBeenCalled();
+        expect(state.sendMessageZulip).toHaveBeenCalledTimes(index === 2 ? 2 : 1);
+      }
+      expect(state.sendMessageZulip.mock.calls[0][1]).toMatch(/rephrase/iu);
+    } finally { store.clear(); clock.mockRestore(); }
   });
 
   it("does not consume the unrelated single-item ordered-list content observed in message 58261", async () => {

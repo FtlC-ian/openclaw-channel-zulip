@@ -944,6 +944,10 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
     });
 
     const rawText = stripHtmlToText(message.content ?? "");
+    const oncharResult = stripOncharPrefix(rawText, oncharPrefixes);
+    const oncharTriggered = oncharEnabled && oncharResult.triggered;
+    const bodySource = oncharTriggered ? oncharResult.stripped : rawText;
+    const bodyText = normalizeMention(bodySource, botUsername);
     const approvalCommandText = stripHtmlToText(stripLeadingZulipApprovalBotMention(message.content ?? "", { userId: String(botUserId), email: botEmail }));
 
     const questionConversation: ZulipQuestionConversation = isDM
@@ -955,13 +959,10 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
       senderId: senderIdentity,
       senderName,
       text: rawText,
+      coreText: bodyText,
       html: message.content ?? "",
       expectedBotMention: botUsername,
     };
-    const oncharResult = stripOncharPrefix(rawText, oncharPrefixes);
-
-    const oncharTriggered = oncharEnabled && oncharResult.triggered;
-
     const mentionRegexes = core.channel.mentions.buildMentionRegexes(cfg, "main");
     // Queue flags target the authenticated bot, even with raw Markdown content.
     // Wildcard-only mentions do not activate the bot; configured triggers remain separate.
@@ -998,7 +999,8 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
       surface: "zulip",
     });
     const isQuestionControl = zulipQuestionZformStore.recognizes(questionMessage);
-    const hasControlCommand = isQuestionControl || core.channel.text.hasControlCommand(approvalCommandText, cfg);
+    const hasOrdinaryControlCommand = core.channel.text.hasControlCommand(approvalCommandText, cfg);
+    const hasControlCommand = isQuestionControl || hasOrdinaryControlCommand;
     const isControlCommand = allowTextCommands && hasControlCommand;
     const useAccessGroups = true;
     const senderAllowedForCommands = isSenderAllowed({
@@ -1095,18 +1097,15 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
         groupId: channelId,
         requireMentionOverride: inboundStreamPolicy?.requireMention ?? messageAccount.requireMention,
       });
-    const shouldBypassMention =
-      isControlCommand && shouldRequireMention && !wasMentioned && commandAuthorized;
-    const effectiveWasMentioned = wasMentioned || shouldBypassMention || oncharTriggered;
+    const mentionedForControl = (control: boolean) => wasMentioned || oncharTriggered ||
+      (control && shouldRequireMention && commandAuthorized);
     const canDetectMention = true;
     const shouldApplyOncharGate =
       oncharEnabled && (kind === "dm" || inboundStreamPolicy?.requireMention !== false);
-    const bodySource = oncharTriggered ? oncharResult.stripped : rawText;
-    const bodyText = normalizeMention(bodySource, botUsername);
-    const passesMessageGates =
-      !(shouldApplyOncharGate && !oncharTriggered && !wasMentioned && !isControlCommand) &&
-      !(shouldRequireMention && !effectiveWasMentioned) && Boolean(bodyText);
-    if (!earlyAction && !passesMessageGates) return;
+    const passesMessageGates = (control: boolean) =>
+      !(shouldApplyOncharGate && !oncharTriggered && !wasMentioned && !control) &&
+      !(shouldRequireMention && !mentionedForControl(control)) && Boolean(bodyText);
+    if (!earlyAction && !passesMessageGates(isControlCommand)) return;
 
     if (options.acceptInbound) {
       const admission = await options.acceptInbound();
@@ -1154,7 +1153,8 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
       questionVote: options.questionVote,
     });
     if (questionControl.recognized) {
-      if (questionControl.status !== "answered" && !options.questionVote) {
+      if (questionControl.status !== "answered" && !options.questionVote &&
+          !(questionControl.status === "rejected" && questionControl.suppressFeedback)) {
         try {
           await sendMessageZulip(
             isDM ? `user:${dmTargetIdentity}` : `stream:${streamId}:${topic}`,
@@ -1169,7 +1169,9 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
       return;
     }
 
-    if (options.questionVote || !passesMessageGates) return;
+    const ordinaryControlCommand = allowTextCommands && hasOrdinaryControlCommand;
+    if (options.questionVote || !passesMessageGates(ordinaryControlCommand)) return;
+    const effectiveWasMentioned = mentionedForControl(ordinaryControlCommand);
     const uploadUrls = extractZulipUploadUrls(message.content ?? "", baseUrl);
     const mediaPaths: string[] = [];
     const mediaTypes: string[] = [];
@@ -2320,6 +2322,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
   const matchingCheckpoint = savedCheckpoint && savedCheckpoint.realmOrigin === checkpointIdentity.realmOrigin &&
     savedCheckpoint.botUserId === checkpointIdentity.botUserId && savedCheckpoint.registrationFingerprint === checkpointIdentity.registrationFingerprint;
   const queue = matchingCheckpoint ? savedCheckpoint! : await registerZulipQueue(client, registration);
+  opts.statusSink?.({ connected: true, lastConnectedAt: Date.now() });
   let queueId = queue.queueId;
   const connection = new ZulipConnection(account.accountId, client, opts.getConfig ?? (() => cfg), opts.abortSignal, cfg);
   let lastEventId = queue.lastEventId;
@@ -2359,6 +2362,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
   const replaceQueue = async () => {
     runtime.log?.("zulip: queue expired, gap unrecovered in Phase A; re-registering");
     const replacement = await registerZulipQueue(client, registration);
+    opts.statusSink?.({ connected: true, lastConnectedAt: Date.now() });
     queueId = replacement.queueId;
     lastEventId = replacement.lastEventId;
     await saveCheckpoint();
@@ -2907,12 +2911,10 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
 
         const events = response.events ?? [];
         runtime.log?.(`zulip: poll ok, ${events.length} events, lastEventId=${lastEventId}`);
-        if (events.length > 0) {
-          opts.statusSink?.({
-            connected: true,
-            lastConnectedAt: Date.now(),
-          });
-        }
+        opts.statusSink?.({
+          connected: true,
+          lastConnectedAt: Date.now(),
+        });
 
         if (events.length === 0) {
           await delay(200, opts.abortSignal);

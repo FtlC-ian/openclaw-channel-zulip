@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { readdir } from "node:fs/promises";
 import type { MessagePresentation } from "../sdk.js";
 import { createZulipClient, type ZulipEvent, type ZulipMessage } from "./client.js";
 import { durableBindings } from "./durable-bindings.js";
@@ -79,6 +80,51 @@ async function answer(vote = event(), accountId = "default") {
 }
 
 describe("native poll question bindings", () => {
+  it.each(["multiple", "ordered", "expired", "terminal-zform", "expired-ordered", "expired-disagreement"])("holds unsafe core-parser pass-through: %s", async mode => {
+    const input = payload();
+    if (mode === "terminal-zform") {
+      const preparation = store.prepare(input, "zform")!;
+      store.register({ preparation, accountId: "default", conversation, authorizedSenderId: identity.email,
+        sourceMessageId: "9002", sourceText: "Question", client });
+      // Core can still own the pending question after a refused channel answer.
+      gateway.resolveOption.mockResolvedValueOnce({ status: "denied" });
+      await store.intercept({ cfg: {}, message: { accountId: "default", conversation, senderId: identity.email,
+        text: `ocq1:${preparation.nonce}:0` } });
+      register(payload(["Staging", "Staging"], ["One", "Two"], "ask_1123456789abcdef0123456789abcdef"));
+    } else {
+      register(input);
+      if (mode.startsWith("expired")) await gateway.registerChannelDelivery.mock.calls[0][0].finalize("Expired");
+      if (mode === "multiple") register(payload(values, values, "ask_1123456789abcdef0123456789abcdef"), "9002");
+    }
+    const text = mode === "multiple" || mode === "expired" ? "2" : "Staging";
+    const message = { accountId: "default", conversation, senderId: identity.email, text,
+      ...(mode.includes("ordered") || mode === "expired-disagreement"
+        ? { html: `<ol start="${mode === "expired-disagreement" ? 2 : 10}"><li>Staging</li></ol>` } : {}) };
+    const dist = new URL("../../node_modules/openclaw/dist/", import.meta.url);
+    const bundle = (await readdir(dist)).find(name => /^gateway-question-[A-Za-z0-9_-]+\.mjs$/u.test(name) && !name.includes("dispatch"))!;
+    const core = await import(/* @vite-ignore */ new URL(bundle, dist).href);
+    expect(core.c([{ id: "q", options: values.map(label => ({ label })), isOther: true }], text))
+      .toEqual({ answers: { q: { answers: [text === "2" ? "Production" : "Staging"] } } });
+    gateway.resolveOption.mockClear();
+    expect(store.recognizes(message)).toBe(true);
+    expect(await store.intercept({ cfg: {}, message })).toMatchObject({ recognized: true, feedback: expect.stringMatching(/rephrase|number|tap/iu) });
+    expect(gateway.resolveOption).not.toHaveBeenCalled();
+  });
+
+  it.each(["10 minutes", "I prefer somewhere else", "Staging\nProduction"])("passes ordinary text that core cannot turn into a declared choice: %s", async text => {
+    register();
+    const dist = new URL("../../node_modules/openclaw/dist/", import.meta.url);
+    const bundle = (await readdir(dist)).find(name => /^gateway-question-[A-Za-z0-9_-]+\.mjs$/u.test(name) && !name.includes("dispatch"))!;
+    const core = await import(/* @vite-ignore */ new URL(bundle, dist).href);
+    expect(core.c([{ id: "q", options: values.map(label => ({ label })), isOther: true }], text))
+      .toEqual({ answers: { q: { answers: [text] } } });
+    const message = { accountId: "default", conversation, senderId: identity.email, text,
+      ...(text.includes("\n") ? { html: "<ul><li>Staging</li><li>Production</li></ul>" } : {}) };
+    expect(store.recognizes(message)).toBe(false);
+    expect(await store.intercept({ cfg: {}, message })).toEqual({ recognized: false });
+    expect(gateway.resolveOption).not.toHaveBeenCalled();
+  });
+
   it.each([false, true])("hints at custom replies only when permitted: %s", customInput => {
     const input = payload();
     if (customInput) allowCustomInput(input);
@@ -151,13 +197,13 @@ describe("native poll question bindings", () => {
     expect(await store.intercept({ cfg: {}, message: { ...message, text: "(2) Same" } })).toMatchObject({ status: "answered", optionValue: "Production" });
   });
 
-  it("passes terminal poll ambiguity through instead of issuing a stale notice", async () => {
+  it("holds terminal canonical ambiguity instead of passing it to core", async () => {
     register(payload(["Staging", "Staging"]));
     const message = { accountId: "default", conversation, senderId: identity.email, text: "1" };
     expect(await store.intercept({ cfg: {}, message })).toMatchObject({ status: "answered" });
     const ambiguous = { ...message, text: "Staging" };
-    expect(await store.intercept({ cfg: {}, message: ambiguous })).toEqual({ recognized: false });
-    expect(store.recognizes(ambiguous)).toBe(false);
+    expect(await store.intercept({ cfg: {}, message: ambiguous })).toMatchObject({ status: "rejected" });
+    expect(store.recognizes(ambiguous)).toBe(true);
     expect(gateway.resolveOption).toHaveBeenCalledOnce();
   });
 
@@ -207,12 +253,12 @@ describe("native poll question bindings", () => {
     expect(gateway.resolveOption).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ questionId, optionValue: "Staging" }));
   });
 
-  it("passes a number through when it would select options on two open polls", async () => {
+  it("holds a number when it would select options on two open polls", async () => {
     register(payload(values, values, "ask_1123456789abcdef0123456789abcdef"), "9002");
     register();
     const message = { accountId: "default", conversation, senderId: identity.email, text: "2" };
-    expect(await store.intercept({ cfg: {}, message })).toEqual({ recognized: false });
-    expect(store.recognizes(message)).toBe(false);
+    expect(await store.intercept({ cfg: {}, message })).toMatchObject({ status: "rejected" });
+    expect(store.recognizes(message)).toBe(true);
     expect(gateway.resolveOption).not.toHaveBeenCalled();
   });
 
@@ -727,25 +773,25 @@ describe("native poll question bindings", () => {
     await vi.waitFor(() => expect(log).toHaveBeenCalledWith(expect.stringContaining("unable to edit poll question 9001")));
   });
 
-  it.each(["2", "Production"])("edits expiry once, ignores votes and releases expired text %s", async text => {
+  it.each(["2", "Production"])("edits expiry once, ignores votes and holds unsafe expired text %s", async text => {
     vi.useFakeTimers();
     register();
     await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
     expect(edits).toEqual([{ type: "question", question: "Expired: reply in text to answer" }]);
     await answer();
     const message = { accountId: "default", conversation, senderId: identity.email, text };
-    expect(store.recognizes(message)).toBe(false);
-    expect(await store.intercept({ cfg: {}, message })).toEqual({ recognized: false });
+    expect(store.recognizes(message)).toBe(true);
+    expect(await store.intercept({ cfg: {}, message })).toMatchObject({ status: "rejected" });
     expect(gateway.resolveOption).not.toHaveBeenCalled();
     expect(edits).toHaveLength(1);
   });
 
-  it("releases typed replies after external expiry but still consumes answered duplicates", async () => {
+  it("holds unsafe replies after external expiry and consumes answered duplicates", async () => {
     register();
     await gateway.registerChannelDelivery.mock.calls[0][0].finalize("Timed out");
     const message = { accountId: "default", conversation, senderId: identity.email, text: "2" };
-    expect(store.recognizes(message)).toBe(false);
-    expect(await store.intercept({ cfg: {}, message })).toEqual({ recognized: false });
+    expect(store.recognizes(message)).toBe(true);
+    expect(await store.intercept({ cfg: {}, message })).toMatchObject({ status: "rejected" });
     store.clear();
     register();
     await answer();

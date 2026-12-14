@@ -3210,7 +3210,7 @@ describe("reaction continuation ingress", () => {
     { content: "Something else", expired: true },
     { content: "Something else", expired: false },
     { content: "Other", expired: false },
-  ])("dispatches poll free text or expired answers: $content / expired=$expired", async ({ content, expired }) => {
+  ])("dispatches ordinary poll text but holds unsafe expired choices: $content / expired=$expired", async ({ content, expired }) => {
     const { zulipQuestionZformStore: store } = await import("./question-zform.js");
     store.clear();
     questionRuntimeMocks.resolveOption.mockClear();
@@ -3232,10 +3232,11 @@ describe("reaction continuation ingress", () => {
       state.pollResponses = [{ result: "success", events: [{ id: 1, type: "message",
         message: { ...makeChannelMessage(++state.nextQuestionMessageId), content } }] }];
       await runMonitorOnce();
-      expect(state.core.channel.inbound.buildContext).toHaveBeenCalledTimes(1);
-      expect(state.core.channel.reply.dispatchReplyWithBufferedBlockDispatcher).toHaveBeenCalledTimes(1);
+      const held = expired && ["2", "Production"].includes(content);
+      expect(state.core.channel.inbound.buildContext).toHaveBeenCalledTimes(held ? 0 : 1);
+      expect(state.core.channel.reply.dispatchReplyWithBufferedBlockDispatcher).toHaveBeenCalledTimes(held ? 0 : 1);
       expect(questionRuntimeMocks.resolveOption).not.toHaveBeenCalled();
-      expect(state.sendMessageZulip).not.toHaveBeenCalled();
+      expect(state.sendMessageZulip).toHaveBeenCalledTimes(held ? 1 : 0);
     } finally {
       store.clear();
     }

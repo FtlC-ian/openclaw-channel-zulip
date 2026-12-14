@@ -744,8 +744,8 @@ export class ZulipQuestionZformStore {
     const selection = parseFallbackSelection(message);
     if (!selection) return false;
     const { activeMatches: active, terminalMatches } = this.fallbackMatches(message, selection);
-    if (active.length === 0) return terminalMatches.length === 1;
-    return !(active.length > 1 && active.every(({ binding, resolution }) => binding.poll && resolution.kind === "match"));
+    if (active.length === 0) return terminalMatches.length === 1 || this.coreCouldSelect(message);
+    return !(active.length > 1 && active.every(({ binding, resolution }) => binding.poll && resolution.kind === "match")) || this.coreCouldSelect(message);
   }
 
   async readVote(params: { event: ZulipEvent; accountId: string; client: ZulipClient; botUserId: string; abortSignal?: AbortSignal }): Promise<ZulipMessage | undefined> {
@@ -837,6 +837,14 @@ export class ZulipQuestionZformStore {
     );
   }
 
+  private coreCouldSelect(message: ZulipQuestionControlMessage): boolean {
+    const text = stripExpectedBotMention(message.text, message.expectedBotMention);
+    const index = /^\d+$/u.test(text) ? Number(text) - 1 : -1;
+    return this.identityBindings(message).some(binding =>
+      (index >= 0 && Boolean(binding.optionValues[index])) || binding.optionValues.some(value =>
+        value.toLowerCase() === (binding.restored ? bindingHash(text.toLowerCase()) : text.toLowerCase())));
+  }
+
   private fallbackBindings(message: ZulipQuestionControlMessage): ZulipQuestionBinding[] {
     return this.identityBindings(message).filter(binding => !binding.poll ||
       (!binding.poll.expired && (binding.terminal || binding.expiresAt > Date.now())));
@@ -871,7 +879,12 @@ export class ZulipQuestionZformStore {
       params.message.expectedBotMention,
     );
     if (!parsed.recognized) {
-      return this.interceptFallback(params);
+      const result = await this.interceptFallback(params);
+      if (!result.recognized && this.coreCouldSelect(params.message)) {
+        return { recognized: true, status: "rejected",
+          feedback: "That reply could select a different question option. Please rephrase, pick by number, or tap the question controls." };
+      }
+      return result;
     }
     if (!parsed.nonce || (parsed.optionIndex === undefined && !parsed.addedKey)) {
       return { recognized: true, status: "rejected", feedback: "That question control is invalid." };

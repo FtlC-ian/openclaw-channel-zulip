@@ -1,5 +1,38 @@
 # Phase 1 native poll questions
 
+## Typed-choice pass-through guard (#165)
+
+Structural boundary: the monitor supplies stripped plain text to core, which owns
+the session's pending question. The public question SDK has no pending-question
+reader. The store therefore checks retained bindings for the same authorized
+sender, account and conversation, including expired/terminal polls and zforms,
+before allowing an otherwise unmatched reply through. A bare in-range integer
+or canonical option text is held with rephrase/number/tap guidance; it is not
+submitted to a possibly different pending question. Ordinary prose, `10 minutes`
+(unless itself a declared choice), display-only collisions and bullet lists
+still pass through. A unique valid local selection retains its existing path.
+This supersedes older pass-through claims below for ambiguous numbers and
+expired canonical replies; expiry alone does not prove core has settled.
+
+Read-only inspection of installed core's
+`gateway-question-DkyPO7Kh.mjs:9` confirms integer-index precedence followed by
+exact option values and eligible case-insensitive labels. The pinned SDK's
+`gateway-question-D6Akq99v.mjs:245` likewise checks indices then labels. The
+regression imports the actual pinned bundle's `buildAgentHarnessUserInputAnswers`
+export (not a copied parser), demonstrating both declared-choice reinterpretation
+and unchanged ordinary Other text. Production does not import private bundles.
+
+Test-value ledger: store `recognizes`/`intercept` owns six unsafe combinations
+(multiple polls, out-of-range HTML, expired number, rejected zform plus live
+display collision, expired out-of-range HTML and expired index disagreement).
+Three real-parser ordinary-text cases independently preserve the #163/#168
+contract. Existing expiry, terminal ambiguity and monitor fixtures now expect
+held canonical text, while unrelated dispatch and ignored votes remain covered.
+No public or test-only production seam, dependency, durable schema or approval
+change. SDK doubles prove plugin settlement requests; the imported parser proves
+real core text normalization, not live session settlement. Independent review
+and live Zulip/Gateway smoke remain parent-owned.
+
 ## Clean typed answers and mobile hint (#168)
 
 Structural constraints: the monitor owns context enrichment; Gateway/core owns

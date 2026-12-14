@@ -448,7 +448,7 @@ describe("ZulipQuestionZformStore resolution", () => {
     } finally { store.clear(); }
   });
 
-  it("keeps a sole finished canonical label stale but passes multiple terminal matches through", async () => {
+  it("keeps a sole finished canonical label stale and holds multiple terminal matches", async () => {
     const store = new ZulipQuestionZformStore();
     const message = { accountId: "default", conversation: { kind: "stream" as const, stream: "debbie", topic: "deploys" },
       senderId: "alice@example.test", text: "Staging" };
@@ -459,8 +459,8 @@ describe("ZulipQuestionZformStore resolution", () => {
       expect(await store.intercept({ cfg: {}, message })).toMatchObject({ status: "stale" });
       register(store, { sourceMessageId: "9002" });
       expect(await store.intercept({ cfg: {}, message })).toMatchObject({ status: "answered" });
-      expect(await store.intercept({ cfg: {}, message })).toEqual({ recognized: false });
-      expect(store.recognizes(message)).toBe(false);
+      expect(await store.intercept({ cfg: {}, message })).toMatchObject({ status: "rejected" });
+      expect(store.recognizes(message)).toBe(true);
       expect(mocks.resolveOption).toHaveBeenCalledTimes(2);
     } finally { store.clear(); }
   });

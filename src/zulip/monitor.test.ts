@@ -3947,7 +3947,7 @@ describe("reaction continuation ingress", () => {
         engagement: { enabled: true, ...config } };
       state.core.channel.groups.resolveRequireMention.mockImplementation(({ requireMentionOverride }) => requireMentionOverride);
     }
-    async function sequence(steps: Array<{ content: string; dispatches: number; elapsed?: number; patch?: Record<string, unknown>; event?: Record<string, unknown>; before?: () => void }>) {
+    async function sequence(steps: Array<{ content: string; dispatches: number; elapsed?: number; patch?: Record<string, unknown>; event?: Record<string, unknown>; before?: () => void | Promise<void> }>) {
       const poll = getZulipEventsWithRetryMock.getMockImplementation()!;
       let now = Date.now();
       const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
@@ -3963,7 +3963,7 @@ describe("reaction continuation ingress", () => {
         getZulipEventsWithRetryMock.mockImplementationOnce(async () => {
           await waitForDispatches();
           now += step.elapsed ?? 0;
-          step.before?.();
+          await step.before?.();
           expected = step.dispatches;
           return { result: "success", events: [{ id: ++nextId, ...(step.event ?? { type: "message", message: {
             ...makeChannelMessage(nextId), timestamp: Math.floor(now / 1000), content: step.content, ...(step.patch ?? {}),
@@ -4067,6 +4067,106 @@ describe("reaction continuation ingress", () => {
       ]);
     });
 
+    it.each(["deferred", "duplicate"])("closes engagement even when stop admission is %s", async admission => {
+      configure();
+      enableDurableInboundJournal();
+      vi.stubEnv("OPENCLAW_ALLOW_MULTI_GATEWAY", "");
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      state.autoAbort = false;
+      const controller = new AbortController();
+      const runtime = { log: vi.fn(), error: vi.fn(), exit: vi.fn() };
+      const poll = getZulipEventsWithRetryMock.getMockImplementation()!;
+      const queue = state.core.state.openChannelIngressQueue({ accountId: "default" });
+      const enqueue = queue.enqueue.getMockImplementation()!;
+      let stopAdmissions = 0;
+      queue.enqueue.mockImplementation(async (...args: any[]) => {
+        if (args[1]?.message?.content !== "/unlisten") return enqueue(...args);
+        stopAdmissions++;
+        if (admission === "deferred") throw new Error("stop admission unavailable");
+        const result = await enqueue(...args);
+        return { ...result, kind: "pending", duplicate: true };
+      });
+      const messages = [
+        { ...makeChannelMessage(++nextId), flags: ["mentioned"] },
+        { ...makeChannelMessage(++nextId), content: "/unlisten" },
+        { ...makeChannelMessage(++nextId), content: "must remain closed" },
+      ].map(message => ({ ...message, timestamp: Math.floor(Date.now() / 1000) }));
+      for (const message of messages) {
+        getZulipEventsWithRetryMock.mockImplementationOnce(async () => ({ events: [{ id: message.id, type: "message", message }] }));
+      }
+      getZulipEventsWithRetryMock.mockImplementationOnce(async () => { controller.abort(); return { events: [] }; });
+      let done = false;
+      const running = runMonitorOnce(controller, runtime).finally(() => { done = true; });
+      try {
+        await pumpUntil(() => done);
+        await running;
+        expect(stopAdmissions).toBe(1);
+        if (admission === "deferred") expect(runtime.error).toHaveBeenCalledWith(expect.stringContaining("durable inbound deferred"));
+        expect(state.core.channel.inbound.dispatch.mock.calls.map(([input]) => input.ctxPayload.MessageSid))
+          .toEqual([String(messages[0].id)]);
+      } finally {
+        controller.abort();
+        await running;
+        getZulipEventsWithRetryMock.mockReset().mockImplementation(poll);
+        vi.useRealTimers();
+      }
+    });
+    it("an older replayed stop does not close a newer window", async () => {
+      configure();
+      const { createZulipDurableInboundMessageId } = await import("./durable-receive.js");
+      const stopId = ++nextId;
+      const durableId = createZulipDurableInboundMessageId({ identity: testDurableIdentity(), accountId: "default", messageId: String(stopId) });
+      enableDurableInboundJournal({ completedLookupFailureIds: [durableId] });
+      let releaseReplay!: () => void;
+      const replayAllowed = new Promise<void>(resolve => { releaseReplay = resolve; });
+      fetchZulipStreamMock.mockImplementationOnce(async () => { await replayAllowed; return { id: "4", name: "debbie" }; });
+      const queue = state.core.state.openChannelIngressQueue({ accountId: "default" });
+      const complete = queue.complete.getMockImplementation()!;
+      let completed!: () => void;
+      const replayCompleted = new Promise<void>(resolve => { completed = resolve; });
+      queue.complete.mockImplementation(async (...args: any[]) => {
+        const result = await complete(...args);
+        if (args[0] === durableId) completed();
+        return result;
+      });
+      try {
+        await sequence([
+          { content: "hello", patch: { flags: ["mentioned"] }, dispatches: 1 },
+          { content: "/unlisten", patch: { id: stopId }, elapsed: 1000, dispatches: 1 },
+          { content: "new address", patch: { flags: ["mentioned"] }, elapsed: 1000, dispatches: 2 },
+          { content: "release replay", patch: { subject: "other topic" }, dispatches: 2, before: releaseReplay },
+          { content: "new window still open", dispatches: 3, before: async () => { await replayCompleted; } },
+        ]);
+      } finally { releaseReplay(); }
+    });
+    it("an older unseen live stop does not close a newer window", async () => {
+      configure();
+      const oldTimestamp = Math.floor(Date.now() / 1000);
+      await sequence([
+        { content: "hello", patch: { flags: ["mentioned"] }, dispatches: 1 },
+        { content: "/unlisten", elapsed: 1000, dispatches: 1 },
+        { content: "new address", patch: { flags: ["mentioned"] }, elapsed: 1000, dispatches: 2 },
+        { content: "/unlisten", patch: { timestamp: oldTimestamp }, dispatches: 2 },
+        { content: "new window still open", dispatches: 3 },
+      ]);
+    });
+    it("an unauthorized sender cannot end another participant's engagement", async () => {
+      configure();
+      await sequence([
+        { content: "hello", patch: { flags: ["mentioned"] }, dispatches: 1 },
+        { content: "/unlisten", patch: { sender_id: 666, sender_email: "stranger@example.test" }, dispatches: 1 },
+        { content: "still following", dispatches: 2 },
+      ]);
+    });
+    it("does not treat /unlisten now as the exact stop command", async () => {
+      configure();
+      await sequence([
+        { content: "hello", patch: { flags: ["mentioned"] }, dispatches: 1 },
+        { content: "/unlisten now", dispatches: 2 },
+        { content: "still following", dispatches: 3 },
+      ]);
+    });
+
     it("is disabled by default", async () => {
       configure();
       delete state.account.config.engagement;
@@ -4120,7 +4220,7 @@ describe("reaction continuation ingress", () => {
       configure();
       await sequence([
         { content: "hello", patch: { flags: ["mentioned"] }, dispatches: 1 },
-        { content: "/unlisten", dispatches: 1 },
+        { content: "/UnLiStEn", dispatches: 1 },
         { content: "no longer followed", dispatches: 1 },
         { content: "hello again", patch: { flags: ["mentioned"] }, dispatches: 2 },
         { content: "followed again", dispatches: 3 },

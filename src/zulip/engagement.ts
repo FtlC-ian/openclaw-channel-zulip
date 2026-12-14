@@ -1,5 +1,5 @@
 export class ZulipTopicEngagement {
-  private readonly deadlines = new Map<string, number>();
+  private readonly deadlines = new Map<string, { deadline: number; openedAt: number }>();
   private readonly closedAt = new Map<string, number>();
   private readonly liveMessageIds = new Set<string>();
 
@@ -20,7 +20,7 @@ export class ZulipTopicEngagement {
   }
 
   private prune(now: number): void {
-    for (const [key, deadline] of this.deadlines) {
+    for (const [key, { deadline }] of this.deadlines) {
       if (deadline <= now) {
         this.deadlines.delete(key);
         this.rememberClosure(key, deadline);
@@ -38,14 +38,18 @@ export class ZulipTopicEngagement {
     const closedAt = this.closedAt.get(key);
     // Zulip timestamps have second precision; message IDs disambiguate same-second redelivery.
     if (closedAt !== undefined && sentAt < Math.floor(closedAt / 1000) * 1000) return;
+    const openedAt = this.deadlines.get(key)?.openedAt ?? now;
     this.deadlines.delete(key);
     if (this.deadlines.size >= 1000) {
       this.deadlines.delete(this.deadlines.keys().next().value!);
     }
-    this.deadlines.set(key, now + ttlMs);
+    this.deadlines.set(key, { deadline: now + ttlMs, openedAt });
   }
 
-  end(key: string, now = Date.now()): void {
+  end(key: string, now = Date.now(), sentAt = now): void {
+    this.prune(now);
+    const window = this.deadlines.get(key);
+    if (window && sentAt < Math.floor(window.openedAt / 1000) * 1000) return;
     this.deadlines.delete(key);
     this.rememberClosure(key, now);
   }

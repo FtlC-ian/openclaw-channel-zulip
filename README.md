@@ -463,12 +463,15 @@ Use `scope: "sender"` to follow only the addressed sender **within that topic**;
 the default `"topic"` permits other authorized participants too. Other streams,
 topics, accounts, and DMs are unaffected.
 
-Send an exact `/unlisten` in an engaged topic, optionally addressed by mention
-or prefix, to end that engagement without an agent turn. It ends the entire
+Send an exact, case-insensitive `/unlisten` in an engaged topic, optionally
+addressed by mention or prefix, to end that engagement without an agent turn. It ends the entire
 topic window in topic scope, or only your window in sender scope. This explicit
 command avoids accidentally stopping on conversational prose. Normal sender
 and command authorization still apply. Mentioning the bot again restarts it.
 There is no unsolicited expiry or stop notification.
+The stop closes the window at the gate before durable admission, even if
+admission defers or reports a duplicate. A stop timestamp older than the
+window's opening cannot close that newer window.
 
 Engagement only relaxes mention/prefix gates: group policy, allowlists, stream
 activation, and topic filters are checked for every message. Unauthorized

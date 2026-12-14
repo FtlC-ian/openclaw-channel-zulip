@@ -384,7 +384,16 @@ function isConnectPhaseError(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
   // Undici fetch wraps connector errors in TypeError.cause; generic fetch failures are ambiguous.
   const transportError = error instanceof TypeError && error.cause instanceof Error ? error.cause : error;
-  const { code, syscall } = transportError as Error & { code?: string; syscall?: string };
+  // Happy-eyeballs (autoSelectFamily) reports one AggregateError whose nested errors carry the
+  // per-address connect failures. It is connect-phase only if every attempt failed before connecting.
+  const nested = (transportError as Error & { errors?: unknown }).errors;
+  if (Array.isArray(nested) && nested.length > 0) return nested.every(isConnectFailure);
+  return isConnectFailure(transportError);
+}
+
+function isConnectFailure(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const { code, syscall } = error as Error & { code?: string; syscall?: string };
   return ["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "UND_ERR_CONNECT_TIMEOUT"].includes(code ?? "") ||
     (code === "ETIMEDOUT" && syscall === "connect");
 }

@@ -164,6 +164,26 @@ describe("ordinary request deadlines", () => {
     expect(fetchImpl).toHaveBeenCalledTimes(2);
   });
 
+  it("retries a write when every happy-eyeballs connect attempt failed", async () => {
+    const attempt = (code: string, address: string) => Object.assign(new Error(`connect ${code} ${address}`), { code, syscall: "connect", address });
+    const aggregate = Object.assign(new AggregateError([attempt("ETIMEDOUT", "2001:db8::1"), attempt("ECONNREFUSED", "192.0.2.1")]), { code: "ETIMEDOUT" });
+    const error = new TypeError("fetch failed", { cause: aggregate });
+    const fetchImpl = vi.fn<typeof fetch>().mockRejectedValueOnce(error).mockImplementation(async () => jsonResponse({ result: "success" }));
+    await expect(zulipRequestWithRetry(clientFor(fetchImpl), "/messages", { method: "POST" }, { baseDelayMs: 0 }))
+      .resolves.toEqual({ result: "success" });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not retry a write when any happy-eyeballs attempt failed after connecting", async () => {
+    const connectFailure = Object.assign(new Error("connect ETIMEDOUT"), { code: "ETIMEDOUT", syscall: "connect" });
+    const midRequest = Object.assign(new Error("socket reset"), { code: "ECONNRESET" });
+    const error = new TypeError("fetch failed", { cause: Object.assign(new AggregateError([connectFailure, midRequest]), { code: "ETIMEDOUT" }) });
+    const fetchImpl = vi.fn<typeof fetch>().mockRejectedValue(error);
+    await expect(zulipRequestWithRetry(clientFor(fetchImpl), "/messages", { method: "POST" }, { maxRetries: 1, baseDelayMs: 0 }))
+      .rejects.toBe(error);
+    expect(fetchImpl).toHaveBeenCalledOnce();
+  });
+
   it("does not impose the ordinary deadline on a multipart file upload", async () => {
     vi.useFakeTimers();
     let finish!: (response: Response) => void;

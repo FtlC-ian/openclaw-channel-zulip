@@ -290,8 +290,18 @@ only the current observer can wake held approval controls. Account-specific
 settlement still rechecks live authorization; the one-second observation interval
 is not an authorization grace period.
 
+Why a timer rather than a reload callback: `src/channel.ts:261-272` declares
+`allowFrom` and account-specific `allowFrom` as noop reload prefixes. The pinned
+public channel contract has no observer-only config-change callback. Making them
+normal reload triggers would restart the whole account monitor/queue, contrary
+to this fix's scope. Merely checking at poll boundaries can delay observation by
+90 seconds; checking only on messages misses idle additions/removals. One unref'd
+one-second timer per monitor checks the normalized set and reconnects only when
+it changes. Teardown clears it. A future public config subscription could replace
+the timer without changing the observer's authorization/readiness contract.
+
 The observer invokes only `exec.approval.list` and/or `plugin.approval.list`, once
-per kind represented in durable approval records, on hello/reconnect. With no
+per supported kind represented in durable approval records, on hello/reconnect. With no
 records it makes no RPC requests. Terminal events are received through the SDK
 client callbacks, not a separate subscription RPC. Resolution remains a separate
 approval-control path; observation never resolves approvals.
@@ -304,36 +314,68 @@ scope requests are a different mechanism, restricted to trusted plugins; they
 are not a way for this external channel to acquire admin access (host docs:
 `docs/plugins/sdk-runtime/gateway-and-nodes.md:307-311`).
 
-Source evidence inspected at `/opt/homebrew/lib/node_modules/openclaw`:
+#### Confirmed #176 cause on the running 2026.12.10 artifact
 
-- `dist/plugin-sdk/gateway-runtime.js:1` exports the helper from
-  `dist/operator-approvals-client-BE1_dPiR.mjs:3`, which supplies the scopes/token
-  described above. Its bootstrap does not invoke another Gateway RPC
-  (`dist/client-bootstrap-Ljql14y2.mjs:6`).
-- `dist/core-method-policy-IGRyLACj.mjs:9` assigns **both** list methods
-  `operator.approvals`; `exec.approvals.*` (plural approvals, policy management)
-  instead requires `operator.admin`.
-- `dist/method-scopes-C7_5h64-.mjs:9` uses the registered scope, falling back to
-  `operator.admin` for unclassified methods. Admin is not required by the
-  inspected list descriptors.
-- `dist/exec-approval-DHDbmanD.mjs:7` routes the exec list through
-  `listVisiblePendingApprovalRequests`;
-  `dist/approval-record-lookup-j98Of6kr.mjs:3` filters records by visibility and
-  recognizes `operator.approvals` plus the internal approval-runtime identity.
-- **Evidence limit:** `package.json:3` in that installation reports
-  **2026.12.2**, not the reported failing 2026.12.10. These are findings about
-  the available installation, not proof of which method policy the failing
-  12.10 process loaded. The exact 12.10 regression requires that process's
-  installed artifact or method-level rejection trace. No host was installed,
-  upgraded, reconfigured or restarted for this change.
+The failing RPC was **`system-agent.approval.list`**, not either supported list
+and not the hello handshake. Four historical Zulip durable approval rows carried
+`approvalKind: "system-agent"`. Restoration interpolated this unchecked persisted
+kind into an RPC name before checking the record. That nonexistent method falls
+through host scope classification to `operator.admin`; adding admin would only
+get past authorization to an unknown method, not provide system-agent replay.
+
+The unsafe delivery-side narrowing was
+`readApprovalDeliveryMetadata as (...) => ApprovalBindingMetadata` in
+`src/zulip/approval-sdk.ts` (before this fix). The local metadata parser correctly
+preserves system-agent metadata from newer hosts, but the reaction binding and
+resolver support only exec/plugin. The old cast could advertise/persist an
+unsupported reaction binding on newer SDKs. The fix validates the kind at the
+reaction-control boundary and filters unsupported historical records **before**
+choosing RPCs. System-agent messages remain with core's ordinary delivery and
+approval handling; they no longer acquire plugin exec/plugin reaction controls.
+Historical unsupported rows are left untouched, not mistaken for resolved
+approvals or allowed to block restoration of supported records.
+
+Actual host root:
+`/Users/debbie/.openclaw/git-install/releases/c0fc9e0d-6972-432b-8341-51acd52661fc/openclaw`:
+
+- `dist/sdk-alias-COm-ccEz.mjs:7` resolves SDK aliases from the host loader;
+  `dist/plugin-module-loader-cache-B1Z4IzgA.mjs:5` installs native resolution hooks.
+  Neither installed Zulip generation's `node_modules` contains OpenClaw (only
+  the channel and zod). A standalone Node resolve there fails; the Gateway loader
+  supplies the host SDK, not a bundled 9.6 SDK.
+- `dist/plugin-sdk/gateway-runtime.js:1` exports
+  `dist/operator-approvals-client-D-i069th.mjs:3` and
+  `dist/readiness-BlaajmI8.mjs:5`. The helper requests only
+  `operator.approvals`, approvals capability, backend/operator, local
+  approval-runtime token and null device identity. Readiness only waits for the
+  event loop and starts the client; it issues no subscription RPC.
+- `dist/core-method-policy-D0tsBA3L.mjs:9` classifies exec/plugin list RPCs as
+  `operator.approvals`; there is no `system-agent.approval.list` descriptor.
+- `dist/method-scopes-B2YTEkq9.mjs:9` falls back to `operator.admin` for
+  unclassified methods. `dist/request-authorization-B4hrfPQY.mjs:3` returns the
+  resulting missing-scope error before dispatch.
+- Existing log `/Users/debbie/.openclaw/logs/openclaw-2026-12-14.log:11372-11374`
+  records successful observer connect, the rejected `system-agent.approval.list`,
+  then the channel error. Read-only metadata inspection confirmed the four
+  system-agent rows. No live Gateway/config/database mutation was performed.
+
+An isolated 12.10 Gateway (own state/config under `/Volumes/WorkingSpace/openclaw/tmp`,
+loopback port 19876, plugins disabled) reproduced: hello grants
+`["operator.approvals"]`, both supported lists succeed, and
+`system-agent.approval.list` returns the exact missing-admin error. It was stopped
+after verification. A separate compiled-reader probe using real host SDK aliases
+accepted a system-agent binding before the guard and returns null afterward.
+The stale `/opt/homebrew/lib/node_modules/openclaw` copy reports 2026.12.2 and is
+not the running host; its earlier inspection alone could not diagnose this defect.
 
 If the running host nevertheless rejects an observer RPC with a missing scope,
 the channel logs one warning per missing scope per process, not an observer error
-on every account start/reconnect. The operator remedy is to verify the running
-Gateway's actual installation and repair/update its method policy so the approval
-list methods accept `operator.approvals`, as the inspected descriptors do, then
-restart the Zulip channel. This is a host compatibility repair, **not** a new
-Zulip config key or a recommendation to grant the plugin `operator.admin`.
+on every account start/reconnect. For #176, upgrade the Zulip plugin to a release
+containing this supported-kind fix and restart its channel. For another scope
+failure, the Gateway operator should inspect the failed RPC in the Gateway
+request log and repair the specific plugin/host incompatibility before restarting
+the channel. This is **not** a new Zulip config key or a recommendation to grant
+the plugin `operator.admin`.
 No unsupported alternate RPC or automatic scope elevation is attempted.
 
 Failed restoration remains not-ready: held `/approve` controls remain owned by
@@ -349,14 +391,17 @@ Regression evidence / test-value audit:
 | Gain/remove while polling | Monitor + real journal: a held row drains on restoration and client stops after removal without another Zulip poll; failed on main |
 | Removal during restoration | Public observer boundary: stop, cancelled readiness, stale hello/event/restoration suppression, re-addition and timer teardown; fake timer controls only lifecycle time, SDK client is mocked; failed on main |
 | Missing scope across starts | Monitor + real journal with controlled restoration rejection: exactly one actionable warning, no repeated observer errors, no settlement or journal loss; failed on main |
+| Historical unsupported kinds | Restoration boundary: system-agent/missing/other kinds cannot manufacture RPCs or block a supported exec record from restoring and settling; three fail-before cases |
+| New unsupported delivery | Pinned-SDK compatibility test retains rejection; real 12.10 compiled-reader probe fails before the explicit guard and passes after. Metadata reader still preserves system-agent data; only reaction binding is restricted |
 
 Existing 24-hour receipt-age, failure/timeout/abort retention, late-restoration
 revocation, live authorization and terminal cleanup tests remain distinct owners
 of their contracts. No test-only production seam was introduced; the observer is
 called by the monitor and the restoration store by the observer. Mocked rejection
-tests prove channel handling, not real 12.10 host authorization behavior.
+tests prove channel handling. The isolated 12.10 wire probe independently proves
+the host's authorization behavior for supported and unclassified RPCs.
 
-No push, PR publication, package installation, config edit, gateway restart or live
+No push, PR publication, package installation, live config edit, live gateway restart or live
 approval was performed by this worker. OG logs were read over SSH; live tests
 reported by Debbie provided the immutable-widget and stream-mention failures. Debbie owns publication and live-client verification. Check
 web/desktop widgets, mobile reactions, external winning decisions, TTL/not-found,

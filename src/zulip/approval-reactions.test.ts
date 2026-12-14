@@ -35,6 +35,36 @@ beforeEach(() => {
 afterEach(() => { vi.useRealTimers(); zulipApprovalReactions.clearAccount("default"); zulipApprovalReactions.clearAccount("other"); });
 
 describe("approval reaction control boundary", () => {
+  it.each(["system-agent", undefined, "other"])("restores supported approvals without inventing a list RPC for legacy kind %s", async approvalKind => {
+    const valid: DurableRecord = { kind: "approval", accountId: "default", scope: "hash", generation: "old", messageId: "10", id: "req-1", approvalKind: "exec", decisions: ["allow-once", "deny"], emojis: [["check", "allow-once"]], expiresAt: Date.now() + 60000 };
+    const unsupported = { ...valid, messageId: "11", id: "legacy", approvalKind } as DurableRecord;
+    const spies = [vi.spyOn(durableBindings, "records").mockResolvedValue([{ key: "legacy", record: unsupported }, { key: "supported", record: valid }]), vi.spyOn(durableBindings, "claim").mockImplementation(async (_key, value) => ({ ...value, generation: "new" })), vi.spyOn(durableBindings, "current").mockResolvedValue(true), vi.spyOn(durableBindings, "remove").mockResolvedValue()];
+    const gatewayRequest = vi.fn(async (method: string) => {
+      if (method !== "exec.approval.list") throw new Error("missing scope: operator.admin");
+      return [{ id: "req-1" }];
+    });
+    try {
+      await store.restore({ cfg, accountId: "default", client, request: gatewayRequest });
+      expect(gatewayRequest.mock.calls).toEqual([["exec.approval.list"]]);
+      expect(durableBindings.claim).toHaveBeenCalledTimes(1);
+      expect(await command()).toBe(true);
+      expect(mocks.resolve).toHaveBeenCalledTimes(1);
+      expect(mocks.resolve).toHaveBeenCalledWith(expect.objectContaining({ approvalId: "req-1", approvalKind: "exec" }));
+    } finally { for (const spy of spies) spy.mockRestore(); }
+  });
+  it("leaves system-agent approval delivery to core without advertising exec/plugin reaction controls", async () => {
+    const pending = payload();
+    (pending.channelData!.execApproval as any).approvalKind = "system-agent";
+    pending.presentation!.blocks = [{ type: "buttons", buttons: [
+      { label: "Allow", action: { type: "command", command: "/approve req-1 allow-once" } },
+      { label: "Deny", action: { type: "command", command: "/approve req-1 deny" } },
+    ] }];
+    expect(readApprovalBinding({ payload: pending })).toBeNull();
+    await store.register({ cfg, accountId: "default", messageId: "10", client, sourceText: "Approval required", payload: pending });
+    expect(await command()).toBe(false);
+    expect(request).not.toHaveBeenCalled();
+    expect(mocks.resolve).not.toHaveBeenCalled();
+  });
   it("keeps a failed approval recovery claim inert", async () => {
     const record: DurableRecord = { kind: "approval", accountId: "default", scope: "hash", generation: "old", messageId: "10", id: "req-1", approvalKind: "exec", decisions: ["allow-once", "deny"], emojis: [["check", "allow-once"]], expiresAt: Date.now() + 60000 };
     const spies = [vi.spyOn(durableBindings, "records").mockResolvedValue([{ key: 'approval:["default","10"]', record }]), vi.spyOn(durableBindings, "claim").mockResolvedValue(undefined)];

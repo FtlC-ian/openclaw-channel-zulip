@@ -95,7 +95,7 @@ export async function startZulipApprovalObserver(params: ApprovalObserverParams)
     if (!scope) { params.onError(error); return; }
     if (warnedObserverScopes.has(scope)) return;
     warnedObserverScopes.add(scope);
-    params.onWarning?.(`zulip: approval terminal observer unavailable: missing scope: ${scope}. Ask the Gateway operator to verify/repair the running host so approval-list RPCs accept operator.approvals, then restart the Zulip channel (see docs/APPROVAL_REACTIONS.md). Held approval controls remain pending for up to 24 hours; no admin scope is requested.`);
+    params.onWarning?.(`zulip: approval terminal observer unavailable: missing scope: ${scope}. Ask the Gateway operator to check the failing RPC in the Gateway request log, repair plugin/host compatibility, then restart the Zulip channel (see docs/APPROVAL_REACTIONS.md). Held approval controls remain pending for up to 24 hours; no admin scope is requested.`);
   };
   const reconcile = async () => {
     if (stopped) return;
@@ -241,7 +241,8 @@ export class ZulipApprovalReactions {
     await binding.seeding;
   }
   async restore(params: { cfg: OpenClawConfig; accountId: string; client: ZulipClient; request: (method: string) => Promise<unknown> }): Promise<void> {
-    const records = (await durableBindings.records(params.accountId, params.client)).filter(({ record }) => record.kind === "approval");
+    const records = (await durableBindings.records(params.accountId, params.client)).filter(({ record }) =>
+      record.kind === "approval" && (record.approvalKind === "exec" || record.approvalKind === "plugin"));
     if (!records.length) return;
     const pending = new Map<string, Set<string>>();
     for (const kind of new Set(records.map(({ record }) => record.approvalKind!))) {

@@ -8,13 +8,17 @@ import { parseZulipGroupRecipient } from "./zulip/direct-message.js";
 type Adapter = NonNullable<ChannelPlugin<ResolvedZulipAccount>["heartbeat"]>;
 type Params = Parameters<NonNullable<Adapter["sendTyping"]>>[0];
 type Guarded = Parameters<NonNullable<Adapter["sendTypingGuarded"]>>[0];
-type Route = { version: number; lastUsed: number; target?: ZulipTypingTarget };
-const routes = new WeakMap<ZulipConnection, Map<string, Route>>();
+type Route = { version: number; clearedThrough: number; lastUsed: number; target?: ZulipTypingTarget };
+const routes = new WeakMap<ZulipConnection, { sequence: number; entries: Map<string, Route> }>();
 
 async function routeFor(params: Params, signal?: AbortSignal, guard?: () => void) {
   const account = resolveZulipAccount(params);
   const connection = getZulipConnection(account.accountId);
   if (!connection) return;
+  let state = routes.get(connection);
+  if (!state) routes.set(connection, state = { sequence: 0, entries: new Map() });
+  // Order calls before canonicalization so clears also seal unresolved aliases.
+  const sequence = ++state.sequence;
   const destination = resolveZulipDestination(params.to, params.threadId, account.config.defaultTopic);
   const waitSignal = AbortSignal.any([AbortSignal.timeout(5000), ...(connection.signal ? [connection.signal] : []), ...(signal ? [signal] : [])]);
   const client: ZulipClient = { ...connection.client, request: (path, init) => {
@@ -27,8 +31,7 @@ async function routeFor(params: Params, signal?: AbortSignal, guard?: () => void
     destination.email = await resolveZulipPrivateRecipient(client, destination.email);
   }
   const key = JSON.stringify(destination.kind === "user" ? { ...destination, email: destination.email.toLowerCase() } : destination);
-  let accountRoutes = routes.get(connection);
-  if (!accountRoutes) routes.set(connection, accountRoutes = new Map());
+  const accountRoutes = state.entries;
   for (const [previousKey, previous] of accountRoutes) {
     if (Date.now() - previous.lastUsed <= 60000) continue;
     previous.version++;
@@ -37,10 +40,10 @@ async function routeFor(params: Params, signal?: AbortSignal, guard?: () => void
   let route = accountRoutes.get(key);
   if (!route) {
     if (accountRoutes.size >= 1000) throw new Error("Zulip typing route limit exceeded");
-    accountRoutes.set(key, route = { version: 0, lastUsed: Date.now() });
+    accountRoutes.set(key, route = { version: 0, clearedThrough: 0, lastUsed: Date.now() });
   }
   route.lastUsed = Date.now();
-  return { connection, destination, route, client };
+  return { connection, destination, route, client, sequence };
 }
 
 async function send(params: Params, signal?: AbortSignal, guard?: () => void) {
@@ -48,15 +51,15 @@ async function send(params: Params, signal?: AbortSignal, guard?: () => void) {
   guard?.();
   const resolved = await routeFor(params, signal, guard);
   if (!resolved) return;
-  const { connection, destination, route, client } = resolved;
-  if (!connection.current(params.cfg) || !connection.polling) return;
+  const { connection, destination, route, client, sequence } = resolved;
+  if (sequence <= route.clearedThrough || !connection.current(params.cfg) || !connection.polling) return;
   const version = route.version;
   const target = route.target ?? (destination.kind === "stream"
     ? { type: "stream" as const, streamId: await resolveZulipStreamId(client, destination.stream), topic: destination.topic }
     : { type: "direct" as const, to: parseZulipGroupRecipient(destination.email) ?? [Number((await fetchZulipUsers(client)).find(user => user.email?.toLowerCase() === destination.email.toLowerCase())?.id)] });
   signal?.throwIfAborted();
   guard?.();
-  if (route.version !== version || !connection.current(params.cfg) || !connection.polling) return;
+  if (sequence <= route.clearedThrough || route.version !== version || !connection.current(params.cfg) || !connection.polling) return;
   if (target.type === "direct" && (!Number.isSafeInteger(target.to[0]) || target.to[0] <= 0)) throw new Error("Zulip typing recipient not found");
   route.target = target;
   await connection.startCore(target, signal, guard);
@@ -74,6 +77,7 @@ export const zulipHeartbeat: Adapter = {
   clearTyping: async params => {
     const resolved = await routeFor(params);
     if (!resolved) return;
+    resolved.route.clearedThrough = Math.max(resolved.route.clearedThrough, resolved.sequence);
     resolved.route.version++;
     if (resolved.route.target) await resolved.connection.clearCore(resolved.route.target);
   },

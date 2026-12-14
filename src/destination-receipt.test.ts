@@ -115,6 +115,16 @@ describe("raw destination, wire request, and explicit receipt agreement", () => 
     expect(bodies.map(body => JSON.parse(body.get("to")!))).toEqual(bodies.map(() => recipients));
   });
 
+  it.each([null, "", "8", "alice example@test", "alice@example:test", "group:8,9"])("rejects collapsed group DM email %s before delivery or routing", async email => {
+    const original = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (url, init) => String(url).endsWith("/users/8")
+      ? Response.json({ result: "success", user: { user_id: 8, email } })
+      : original(url, init));
+    await expect(send("text", "user:group:8,999")).rejects.toThrow(/email/i);
+    await expect(resolveZulipOutboundSessionRoute({ cfg, agentId: "main", target: "user:group:8,999" })).rejects.toThrow(/email/i);
+    expect(bodies).toEqual([]);
+  });
+
   it("rejects a self-only group DM without delivery or a route", async () => {
     await expect(send("text", "user:group:999,999")).rejects.toThrow();
     expect(await resolveZulipOutboundSessionRoute({ cfg, agentId: "main", target: "user:group:999,999" })).toBeNull();

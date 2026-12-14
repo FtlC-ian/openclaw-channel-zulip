@@ -1,5 +1,6 @@
 import { validateZulipResourceId } from "./resource-id.js";
 import { parseZulipGroupRecipient } from "./direct-message.js";
+import { parseZulipTarget } from "./destination.js";
 import { createHash } from "node:crypto";
 
 export type ZulipClient = {
@@ -398,7 +399,11 @@ export async function resolveZulipPrivateRecipient(client: ZulipClient, recipien
   if (participants.length === 0) throw new Error("Zulip group DM has no recipients other than this bot");
   if (participants.length === 1) {
     const user = await fetchZulipUser(client, String(participants[0]));
-    return user.email?.trim() || user.id;
+    const target = parseZulipTarget(`user:${user.email?.trim() ?? ""}`);
+    if (target.kind !== "user" || target.email.startsWith("group:")) {
+      throw new Error("Zulip group DM collapse requires a valid user email");
+    }
+    return target.email;
   }
   return `group:${participants.join(",")}`;
 }

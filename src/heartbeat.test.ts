@@ -167,6 +167,40 @@ describe("Zulip heartbeat transport", () => {
     expect(subject.typing()).toHaveLength(0);
   });
 
+  it.each([
+    { target: "user:group:8,9,999", clear: "dm:group:8,9", recipients: "[8,9]" },
+    { target: "user:group:7,999", clear: "user:person@test", recipients: "[7]" },
+  ])("clear of $clear seals a pending self lookup for $target", async ({ target, clear, recipients }) => {
+    const subject = setup();
+    let finish!: (response: Response) => void;
+    subject.fetchImpl.mockImplementationOnce(async () => new Promise(resolve => { finish = resolve; }));
+    const pending = heartbeat.sendTyping!(params(target));
+    await vi.waitFor(() => expect(subject.fetchImpl).toHaveBeenCalledTimes(1));
+    expect(String(subject.fetchImpl.mock.calls[0][0])).toMatch(/\/users\/me$/);
+    await heartbeat.clearTyping!(params(clear));
+    finish(Response.json({ result: "success", user_id: 999, email: "bot@test" }));
+    await pending;
+    expect(subject.typing()).toEqual([]);
+    await heartbeat.sendTyping!(params(target));
+    await heartbeat.clearTyping!(params(clear));
+    expect(subject.typing()).toEqual([
+      { op: "start", type: "direct", to: recipients },
+      { op: "stop", type: "direct", to: recipients },
+    ]);
+  });
+
+  it("clearing an unrelated route does not cancel group DM canonicalization", async () => {
+    const subject = setup();
+    let finish!: (response: Response) => void;
+    subject.fetchImpl.mockImplementationOnce(async () => new Promise(resolve => { finish = resolve; }));
+    const pending = heartbeat.sendTyping!(params("user:group:8,9,999"));
+    await vi.waitFor(() => expect(subject.fetchImpl).toHaveBeenCalledTimes(1));
+    await heartbeat.clearTyping!(params("user:person@test"));
+    finish(Response.json({ result: "success", user_id: 999, email: "bot@test" }));
+    await pending;
+    expect(subject.typing()).toEqual([{ op: "start", type: "direct", to: "[8,9]" }]);
+  });
+
   it("cancellation after a late start settles sends a compensating stop", async () => {
     const subject = setup();
     const controller = new AbortController();

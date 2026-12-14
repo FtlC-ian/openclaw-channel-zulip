@@ -287,7 +287,13 @@ export function createZulipClient(params: {
       const redactJson = (value: unknown): unknown => {
         if (typeof value === "string") return redactText(value);
         if (Array.isArray(value)) return value.map(redactJson);
-        if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, redactJson(item)]));
+        if (value && typeof value === "object") {
+          const safe = Object.fromEntries(Object.entries(value).map(([key, item]) => [key, redactJson(item)]));
+          if (path === "/submessage" && safe.type === "question" && typeof safe.question === "string" && safe.question.length > 512) {
+            safe.question = `${safe.question.slice(0, 511).replace(/[\uD800-\uDBFF]$/u, "")}…`;
+          }
+          return safe;
+        }
         return value;
       };
       const textFields = messageRequest ? ["content", "topic", "widget_content"]

@@ -536,7 +536,7 @@ describe("native poll question bindings", () => {
     expect(await answer(added(`  ${text}  `))).toMatchObject({ optionValue: text });
     await vi.waitFor(() => expect(edits).toHaveLength(1));
     expect(edits[0].question.length).toBeLessThanOrEqual(512);
-    expect(edits[0].question).toMatch(/^Answered: \*\*BBQ\*\* \[link\]\(https:\/\/example\.test\)/u);
+    expect(edits[0].question).toMatch(/^Answered: \*\*BBQ\*\* \[link\]\(https:\/\/example\.\[redacted\]\)/u);
     expect(edits[0].question).not.toContain("\n");
   });
 

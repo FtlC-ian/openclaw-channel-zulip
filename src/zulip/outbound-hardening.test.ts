@@ -30,6 +30,131 @@ function transport(config = cfg, getConfig?: () => typeof cfg) {
 }
 
 describe("hardening review regressions", () => {
+  it.each([false, true])("review R10 keeps the sending key guarded when getConfig throws (startup=%s)", async startup => {
+    let fails = startup;
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { client, calls } = transport(cfg, () => {
+      if (fails) throw new Error(`config failure ${key}`);
+      return cfg;
+    });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    fails = true;
+    await editZulipMessage(client, { messageId: "42", content: key });
+    expect(calls[0].body.get("content")).toBe("[redacted]\n⚠️ A credential was removed from this message.");
+    expect(JSON.stringify(warn.mock.calls)).toContain("refresh failed");
+    expect(JSON.stringify(warn.mock.calls)).not.toContain(key);
+  });
+
+  it("review R10 handles a rejected background refresh without losing known credentials", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const original = accounts.resolveZulipRuntimeAccount;
+    vi.spyOn(accounts, "resolveZulipRuntimeAccount").mockImplementation(async params => {
+      const account = await original(params);
+      return new Proxy(account, { get(target, property, receiver) {
+        if (property === "apiKey") throw new Error(`resolver accessor failure ${key}`);
+        return Reflect.get(target, property, receiver);
+      } });
+    });
+    const { client, calls } = transport();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    await editZulipMessage(client, { messageId: "42", content: other });
+    expect(calls[0].body.get("content")).toBe("[redacted]\n⚠️ A credential was removed from this message.");
+    expect(JSON.stringify(warn.mock.calls)).toContain("refresh failed");
+    expect(JSON.stringify(warn.mock.calls)).not.toContain(key);
+  });
+
+  it("review R10 always redacts a short sending key", async () => {
+    const sent: string[] = [];
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const client = createZulipClient({ baseUrl: "https://zulip.test", email: "bot@test", apiKey: "tiny", cfg,
+      fetchImpl: async (_, init) => {
+        sent.push(new URLSearchParams(String(init?.body)).get("content")!);
+        return Response.json({ result: "success" });
+      } });
+    await editZulipMessage(client, { messageId: "42", content: "tiny" });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    await editZulipMessage(client, { messageId: "42", content: "tiny" });
+    expect(sent).toEqual(Array(2).fill("[redacted]\n⚠️ A credential was removed from this message."));
+  });
+
+  it("review R10 keeps expanded poll question redactions within the heading limit", async () => {
+    let sent: any;
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const client = createZulipClient({ baseUrl: "https://zulip.test", email: "bot@test", apiKey: "tiny", cfg,
+      fetchImpl: async (_, init) => {
+        sent = JSON.parse(new URLSearchParams(String(init?.body)).get("content")!);
+        return Response.json({ result: "success" });
+      } });
+    await client.request("/submessage", { method: "POST", body: new URLSearchParams({
+      content: JSON.stringify({ type: "question", question: `tiny${"x".repeat(508)}` }),
+    }).toString() });
+    expect(sent.question).toHaveLength(512);
+    expect(sent.question.startsWith("[redacted]")).toBe(true);
+    expect(sent.question.endsWith("…")).toBe(true);
+    expect(sent.question).not.toContain("tiny");
+  });
+
+  it("review R9 retains a failed account, replaces it on recovery and drops it on removal", async () => {
+    const previous = "account-b-before-123456";
+    const rotated = "account-b-rotated-123456";
+    vi.stubEnv("ZULIP_H1_RETAINED_REF", previous);
+    let live = structuredClone(cfg);
+    live.channels.zulip.accounts.second.apiKey = { source: "env", provider: "default", id: "ZULIP_H1_RETAINED_REF" };
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { client, calls } = transport(cfg, () => live);
+    const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+    const send = (content: string) => editZulipMessage(client, { messageId: "42", content });
+    await flush();
+    await send(previous);
+    expect(calls.at(-1)!.body.get("content")).toContain("[redacted]");
+    vi.stubEnv("ZULIP_H1_RETAINED_REF", undefined);
+    live = structuredClone(live);
+    live.channels.zulip.accounts.second.enabled = false;
+    await send("trigger failed refresh");
+    await flush();
+    await send(previous);
+    expect(calls.at(-1)!.body.get("content")).toBe("[redacted]\n⚠️ A credential was removed from this message.");
+    vi.stubEnv("ZULIP_H1_RETAINED_REF", rotated);
+    live = structuredClone(live);
+    live.channels.zulip.accounts.second.enabled = true;
+    await send("trigger recovery");
+    await flush();
+    await send(`${previous} ${rotated}`);
+    expect(calls.at(-1)!.body.get("content")).toBe(`${previous} [redacted]\n⚠️ A credential was removed from this message.`);
+    live = structuredClone(live);
+    delete live.channels.zulip.accounts.second;
+    await send(rotated);
+    expect(calls.at(-1)!.body.get("content")).toBe(rotated);
+    await flush();
+    await send(rotated);
+    expect(calls.at(-1)!.body.get("content")).toBe(rotated);
+  });
+
+  it("review R9 retains gateway values across unsupported references and drops replaced or removed values", async () => {
+    let live = structuredClone(cfg);
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { client, calls } = transport(cfg, () => live);
+    const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+    const send = () => editZulipMessage(client, { messageId: "42", content: `${token} ${password}` });
+    await flush();
+    live = structuredClone(live);
+    live.gateway.auth = { token: { source: "env", provider: "default", id: "MISSING_GATEWAY" }, password: { source: "env", provider: "default", id: "MISSING_GATEWAY" } };
+    await send();
+    await flush();
+    await send();
+    expect(calls.at(-1)!.body.get("content")).toBe("[redacted] [redacted]\n⚠️ A credential was removed from this message.");
+    live = structuredClone(live);
+    live.gateway.auth = { token: "replacement-token-123456", password: "replacement-password-123456" };
+    await send();
+    await flush();
+    await send();
+    expect(calls.at(-1)!.body.get("content")).toBe(`${token} ${password}`);
+    live = structuredClone(live);
+    delete live.gateway.auth;
+    await editZulipMessage(client, { messageId: "42", content: "replacement-token-123456 replacement-password-123456" });
+    expect(calls.at(-1)!.body.get("content")).toBe("replacement-token-123456 replacement-password-123456");
+  });
+
   it.each([false, true])("review R1 isolates an unresolved secondary account (disabled=%s)", async disabled => {
     vi.stubEnv("ZULIP_H1_MISSING_REF", undefined);
     const config = structuredClone(cfg);
@@ -190,7 +315,7 @@ describe("hardening review regressions", () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
     const { client, calls } = transport(cfg, () => live);
     await new Promise<void>(resolve => setImmediate(resolve));
-    live = structuredClone(cfg);
+    live = structuredClone(live);
     live.channels.zulip.accounts["review-pending"] = { apiKey: newPlain };
     vi.useFakeTimers();
     let settled = false;

@@ -40,6 +40,8 @@ type ZulipQuestionBinding = {
   sourceText: string;
   expiresAt: number;
   terminal: boolean;
+  coreFinalized?: boolean;
+  lastHeldNoticeAt?: number;
   resolving: boolean;
   poll?: { client: ZulipClient; displayOptions: string[]; customInput: boolean; addedOptions: Map<string, string>; logWarn?: (message: string) => void; expired?: boolean; editQueue?: Promise<void>; pendingHeading?: string };
   restored?: boolean;
@@ -81,6 +83,7 @@ export type ZulipQuestionControlMessage = {
   senderId: string;
   senderName?: string;
   text: string;
+  coreText?: string;
   html?: string;
   expectedBotMention?: string;
 };
@@ -88,7 +91,7 @@ export type ZulipQuestionControlMessage = {
 export type ZulipQuestionControlResult =
   | { recognized: false }
   | { recognized: true; status: "answered"; optionValue: string }
-  | { recognized: true; status: "rejected"; feedback: string }
+  | { recognized: true; status: "rejected"; feedback: string; suppressFeedback?: boolean }
   | { recognized: true; status: "stale"; feedback: string };
 
 export type ZulipQuestionDeliveryContext = {
@@ -679,6 +682,7 @@ export class ZulipQuestionZformStore {
         questionId: binding.questionId,
         deliveryId: `zulip-${binding.poll ? "poll" : "zform"}:${accountId}:${sourceMessageId}`,
         finalize: async (statusLine) => {
+          binding.coreFinalized = true;
           if (binding.poll) {
             if (binding.terminal || binding.resolving) return;
             if (/^(?:expired|timed out)\b/iu.test(statusLine)) {
@@ -742,10 +746,10 @@ export class ZulipQuestionZformStore {
       return true;
     }
     const selection = parseFallbackSelection(message);
-    if (!selection) return false;
+    if (!selection) return Boolean(this.coreCouldSelect(message));
     const { activeMatches: active, terminalMatches } = this.fallbackMatches(message, selection);
-    if (active.length === 0) return terminalMatches.length === 1 || this.coreCouldSelect(message);
-    return !(active.length > 1 && active.every(({ binding, resolution }) => binding.poll && resolution.kind === "match")) || this.coreCouldSelect(message);
+    if (active.length === 0) return terminalMatches.length === 1 || Boolean(this.coreCouldSelect(message));
+    return !(active.length > 1 && active.every(({ binding, resolution }) => binding.poll && resolution.kind === "match")) || Boolean(this.coreCouldSelect(message));
   }
 
   async readVote(params: { event: ZulipEvent; accountId: string; client: ZulipClient; botUserId: string; abortSignal?: AbortSignal }): Promise<ZulipMessage | undefined> {
@@ -847,17 +851,18 @@ export class ZulipQuestionZformStore {
     );
   }
 
-  private coreCouldSelect(message: ZulipQuestionControlMessage): boolean {
-    const text = stripExpectedBotMention(message.text, message.expectedBotMention);
+  private coreCouldSelect(message: ZulipQuestionControlMessage): ZulipQuestionBinding | undefined {
+    const text = (message.coreText ?? stripExpectedBotMention(message.text, message.expectedBotMention)).trim();
     const index = /^\d+$/u.test(text) ? Number(text) - 1 : -1;
-    return this.identityBindings(message).some(binding =>
-      (index >= 0 && Boolean(binding.optionValues[index])) || binding.optionValues.some(value =>
-        value.toLowerCase() === (binding.restored ? bindingHash(text.toLowerCase()) : text.toLowerCase())));
+    return this.identityBindings(message).find(binding =>
+      !binding.coreFinalized && (binding.terminal || binding.expiresAt > Date.now()) &&
+      ((index >= 0 && Boolean(binding.optionValues[index])) || binding.optionValues.some(value =>
+        value.toLowerCase() === (binding.restored ? bindingHash(text.toLowerCase()) : text.toLowerCase()))));
   }
 
   private fallbackBindings(message: ZulipQuestionControlMessage): ZulipQuestionBinding[] {
-    return this.identityBindings(message).filter(binding => !binding.poll ||
-      (!binding.poll.expired && (binding.terminal || binding.expiresAt > Date.now())));
+    return this.identityBindings(message).filter(binding => !binding.coreFinalized && (!binding.poll ||
+      (!binding.poll.expired && (binding.terminal || binding.expiresAt > Date.now()))));
   }
 
   private expireBinding(binding: ZulipQuestionBinding, editHeading = true): void {
@@ -890,8 +895,13 @@ export class ZulipQuestionZformStore {
     );
     if (!parsed.recognized) {
       const result = await this.interceptFallback(params);
-      if (!result.recognized && this.coreCouldSelect(params.message)) {
+      const heldBinding = !result.recognized ? this.coreCouldSelect(params.message) : undefined;
+      if (heldBinding) {
+        const now = Date.now();
+        const suppressFeedback = heldBinding.lastHeldNoticeAt !== undefined && now - heldBinding.lastHeldNoticeAt < 60_000;
+        if (!suppressFeedback) heldBinding.lastHeldNoticeAt = now;
         return { recognized: true, status: "rejected",
+          suppressFeedback,
           feedback: "That reply could select a different question option. Please rephrase, pick by number, or tap the question controls." };
       }
       return result;
@@ -936,6 +946,7 @@ export class ZulipQuestionZformStore {
         clientDisplayName: `Zulip question (${params.message.senderId})`,
       });
       const result = await (binding.poll ? boundedPollOperation(params.abortSignal, resolve) : resolve());
+      if (result.status === "answered" || result.status === "already-terminal") binding.coreFinalized = true;
       if (result.status === "already-terminal") {
         this.markTerminal(binding);
         void this.updatePoll(binding, "That question is no longer active.");
@@ -1038,6 +1049,7 @@ export class ZulipQuestionZformStore {
         clientDisplayName: `Zulip question (${params.message.senderId})`,
       });
       const result = await (binding.poll ? boundedPollOperation(params.abortSignal, resolve) : resolve());
+      if (result.status === "answered" || result.status === "already-terminal") binding.coreFinalized = true;
       if (result.status === "already-terminal") {
         this.markTerminal(binding);
         void this.updatePoll(binding, "That question is no longer active.");

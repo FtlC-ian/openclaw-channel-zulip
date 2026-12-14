@@ -50,17 +50,27 @@ existing timer, settlement and finalizer paths.
 
 ## Typed-choice pass-through guard (#165)
 
-Structural boundary: the monitor supplies stripped plain text to core, which owns
-the session's pending question. The public question SDK has no pending-question
-reader. The store therefore checks retained bindings for the same authorized
-sender, account and conversation, including expired/terminal polls and zforms,
-before allowing an otherwise unmatched reply through. A bare in-range integer
-or canonical option text is held with rephrase/number/tap guidance; it is not
-submitted to a possibly different pending question. Ordinary prose, `10 minutes`
-(unless itself a declared choice), display-only collisions and bullet lists
-still pass through. A unique valid local selection retains its existing path.
-This supersedes older pass-through claims below for ambiguous numbers and
-expired canonical replies; expiry alone does not prove core has settled.
+Structural boundary: the monitor supplies normalized `bodyText` to core, which
+owns the session's pending question. Local choices still use original raw text
+and HTML; the reinterpretation guard uses that exact core-bound text, including
+onchar prefix and mention removal. The public question SDK has no pending-question
+reader. The store checks bindings for the same authorized sender, account and
+conversation only while core may still own the question: an open, unexpired
+binding, or one closed locally by expiry/refused settlement without core
+finalization. A separate in-memory `coreFinalized` flag records every Gateway
+finalizer callback, successful settlement and already-terminal settlement, even
+when the binding was already closed locally. Core-finalized bindings never hold
+ordinary text, including bare in-range numbers and canonical labels; explicit
+stale controls remain consumed. Retention is not evidence of core pending state.
+
+A bare in-range integer or canonical option text that would otherwise pass
+through is held with rephrase/number/tap guidance, not submitted to a possibly
+different question. Each binding emits at most one such notice every 60 seconds;
+later unsafe replies remain held silently, without a timer or extra map. Ordinary
+prose, `10 minutes` (unless itself a declared choice), display-only collisions and
+bullet lists still pass through, as does all ordinary text with no bindings.
+A unique valid local selection retains its existing path. Local expiry alone
+does not prove core has settled; external expiry/finalize does release text.
 
 Read-only inspection of installed core's
 `gateway-question-DkyPO7Kh.mjs:9` confirms integer-index precedence followed by
@@ -71,15 +81,39 @@ export (not a copied parser), demonstrating both declared-choice reinterpretatio
 and unchanged ordinary Other text. Production does not import private bundles.
 
 Test-value ledger: store `recognizes`/`intercept` owns six unsafe combinations
-(multiple polls, out-of-range HTML, expired number, rejected zform plus live
-display collision, expired out-of-range HTML and expired index disagreement).
-Three real-parser ordinary-text cases independently preserve the #163/#168
-contract. Existing expiry, terminal ambiguity and monitor fixtures now expect
-held canonical text, while unrelated dispatch and ignored votes remain covered.
-No public or test-only production seam, dependency, durable schema or approval
-change. SDK doubles prove plugin settlement requests; the imported parser proves
-real core text normalization, not live session settlement. Independent review
-and live Zulip/Gateway smoke remain parent-owned.
+(multiple polls, out-of-range HTML, locally expired number, rejected zform plus
+live display collision, locally expired out-of-range HTML and locally expired
+index disagreement). The real pinned-parser assertions remain. Three real-parser
+ordinary-text cases independently preserve the #163/#168 contract. Existing
+external-expiry and settled duplicate fixtures now release text for poll and
+zform; local-expiry/refused-settlement cases separately prove that a subsequent
+core finalizer releases the hold. No-binding cases retain the empty-store rule.
+The monitor ingress boundary owns normalized `> 2` onchar protection and actual
+notice sends at 0, 59,999 and 60,000 ms; a bare `2` variant independently catches
+the cooldown regression without the normalization bug masking it. Existing
+monitor expiry fixtures own actual ordinary dispatch, not just recognition.
+
+Cycle 2 fail-before against unchanged production at `825eefeb6757442015a02a5c404092cfb5803e78`:
+**6 failed, 3 passed, 445 skipped** (2 files; exit 1). Core-finalized canonical
+ambiguity and bare numbers were still held; two external-expiry ingress cases
+never built context; onchar `> 2` built context unexpectedly; bare `2` sent two
+notices instead of one inside the cooldown. Log: task TMPDIR
+`zulip170-cycle2-red.log`. Final full verification: **42 Vitest files / 1,368
+tests passed**, **15 script tests passed**, build/TypeScript, manifest and
+**36 SDK specifiers** passed; `git diff --check` passed. Logs:
+`zulip170-cycle2-full.log`, `zulip170-cycle2-build.log` under
+`/Volumes/WorkingSpace/openclaw/tmp`, used as `TMPDIR` throughout.
+
+`test-value-audit` search/read was attempted but the skill remains unavailable;
+the ownership ledger above is the manual gate. Production caller/reference
+searches covered message/result types, `recognizes`/`intercept`, send registration,
+restore, finalizer, local expiry and both settlement paths. Optional `coreText`
+and `suppressFeedback` are consumed by the production monitor; there is no new
+test-only seam, dependency, durable schema or approval change. No #161, #157 or
+#159 production behavior changed. SDK doubles prove plugin settlement requests;
+the imported parser proves real core reinterpretation, not live settlement.
+Independent review and live Zulip/Gateway smoke remain parent-owned. No push,
+external comment or reviewer request was made in this local-only cycle.
 
 ## Clean typed answers and mobile hint (#168)
 

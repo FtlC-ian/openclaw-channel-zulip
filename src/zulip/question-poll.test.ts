@@ -92,8 +92,11 @@ describe("native poll question bindings", () => {
         text: `ocq1:${preparation.nonce}:0` } });
       register(payload(["Staging", "Staging"], ["One", "Two"], "ask_1123456789abcdef0123456789abcdef"));
     } else {
+      if (mode.startsWith("expired")) vi.useFakeTimers();
       register(input);
-      if (mode.startsWith("expired")) await gateway.registerChannelDelivery.mock.calls[0][0].finalize("Expired");
+      if (mode.startsWith("expired")) {
+        await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
+      }
       if (mode === "multiple") register(payload(values, values, "ask_1123456789abcdef0123456789abcdef"), "9002");
     }
     const text = mode === "multiple" || mode === "expired" ? "2" : "Staging";
@@ -108,6 +111,31 @@ describe("native poll question bindings", () => {
     gateway.resolveOption.mockClear();
     expect(store.recognizes(message)).toBe(true);
     expect(await store.intercept({ cfg: {}, message })).toMatchObject({ recognized: true, feedback: expect.stringMatching(/rephrase|number|tap/iu) });
+    expect(gateway.resolveOption).not.toHaveBeenCalled();
+  });
+
+  it.each(["local expiry", "refused settlement"])("releases a locally closed binding only after core finalizes: %s", async reason => {
+    vi.useFakeTimers();
+    const preparation = register();
+    if (reason === "local expiry") await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
+    else {
+      gateway.resolveOption.mockResolvedValueOnce({ status: "denied" });
+      await store.intercept({ cfg: {}, message: { accountId: "default", conversation, senderId: identity.email,
+        text: `ocq1:${preparation.nonce}:0` } });
+    }
+    const message = { accountId: "default", conversation, senderId: identity.email, text: "Staging",
+      html: '<ol start="10"><li>Staging</li></ol>' };
+    expect(store.recognizes(message)).toBe(true);
+    expect(await store.intercept({ cfg: {}, message })).toMatchObject({ status: "rejected" });
+    await gateway.registerChannelDelivery.mock.calls[0][0].finalize("Answered");
+    expect(store.recognizes(message)).toBe(false);
+    expect(await store.intercept({ cfg: {}, message })).toEqual({ recognized: false });
+  });
+
+  it.each(["2", "Staging", "10 minutes", "- Staging\n- Production"])("passes all text without bindings: %s", async text => {
+    const message = { accountId: "default", conversation, senderId: identity.email, text };
+    expect(store.recognizes(message)).toBe(false);
+    expect(await store.intercept({ cfg: {}, message })).toEqual({ recognized: false });
     expect(gateway.resolveOption).not.toHaveBeenCalled();
   });
 
@@ -197,13 +225,13 @@ describe("native poll question bindings", () => {
     expect(await store.intercept({ cfg: {}, message: { ...message, text: "(2) Same" } })).toMatchObject({ status: "answered", optionValue: "Production" });
   });
 
-  it("holds terminal canonical ambiguity instead of passing it to core", async () => {
+  it("releases core-finalized canonical ambiguity", async () => {
     register(payload(["Staging", "Staging"]));
     const message = { accountId: "default", conversation, senderId: identity.email, text: "1" };
     expect(await store.intercept({ cfg: {}, message })).toMatchObject({ status: "answered" });
     const ambiguous = { ...message, text: "Staging" };
-    expect(await store.intercept({ cfg: {}, message: ambiguous })).toMatchObject({ status: "rejected" });
-    expect(store.recognizes(ambiguous)).toBe(true);
+    expect(await store.intercept({ cfg: {}, message: ambiguous })).toEqual({ recognized: false });
+    expect(store.recognizes(ambiguous)).toBe(false);
     expect(gateway.resolveOption).toHaveBeenCalledOnce();
   });
 
@@ -826,16 +854,16 @@ describe("native poll question bindings", () => {
     expect(edits).toHaveLength(1);
   });
 
-  it("holds unsafe replies after external expiry and consumes answered duplicates", async () => {
+  it("releases bare in-range numbers after external expiry and successful settlement", async () => {
     register();
     await gateway.registerChannelDelivery.mock.calls[0][0].finalize("Timed out");
     const message = { accountId: "default", conversation, senderId: identity.email, text: "2" };
-    expect(store.recognizes(message)).toBe(true);
-    expect(await store.intercept({ cfg: {}, message })).toMatchObject({ status: "rejected" });
+    expect(store.recognizes(message)).toBe(false);
+    expect(await store.intercept({ cfg: {}, message })).toEqual({ recognized: false });
     store.clear();
     register();
     await answer();
-    expect(await store.intercept({ cfg: {}, message })).toMatchObject({ status: "stale" });
+    expect(await store.intercept({ cfg: {}, message })).toEqual({ recognized: false });
   });
 
   it.each(["Cancelled", "Timed out"])("keeps external %s finalization visible and ignores later votes", async status => {

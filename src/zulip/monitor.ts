@@ -939,6 +939,10 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
     });
 
     const rawText = stripHtmlToText(message.content ?? "");
+    const oncharResult = stripOncharPrefix(rawText, oncharPrefixes);
+    const oncharTriggered = oncharEnabled && oncharResult.triggered;
+    const bodySource = oncharTriggered ? oncharResult.stripped : rawText;
+    const bodyText = normalizeMention(bodySource, botUsername);
     const approvalCommandText = stripHtmlToText(stripLeadingZulipApprovalBotMention(message.content ?? "", { userId: String(botUserId), email: botEmail }));
 
     const questionConversation: ZulipQuestionConversation = isDM
@@ -950,13 +954,10 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
       senderId: senderIdentity,
       senderName,
       text: rawText,
+      coreText: bodyText,
       html: message.content ?? "",
       expectedBotMention: botUsername,
     };
-    const oncharResult = stripOncharPrefix(rawText, oncharPrefixes);
-
-    const oncharTriggered = oncharEnabled && oncharResult.triggered;
-
     const mentionRegexes = core.channel.mentions.buildMentionRegexes(cfg, "main");
     // Queue flags target the authenticated bot, even with raw Markdown content.
     // Wildcard-only mentions do not activate the bot; configured triggers remain separate.
@@ -1085,8 +1086,6 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
     const canDetectMention = true;
     const shouldApplyOncharGate =
       oncharEnabled && (kind === "dm" || inboundStreamPolicy?.requireMention !== false);
-    const bodySource = oncharTriggered ? oncharResult.stripped : rawText;
-    const bodyText = normalizeMention(bodySource, botUsername);
     const passesMessageGates =
       !(shouldApplyOncharGate && !oncharTriggered && !wasMentioned && !isControlCommand) &&
       !(shouldRequireMention && !effectiveWasMentioned) && Boolean(bodyText);
@@ -1138,7 +1137,8 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
       questionVote: options.questionVote,
     });
     if (questionControl.recognized) {
-      if (questionControl.status !== "answered" && !options.questionVote) {
+      if (questionControl.status !== "answered" && !options.questionVote &&
+          !(questionControl.status === "rejected" && questionControl.suppressFeedback)) {
         try {
           await sendMessageZulip(
             isDM ? `user:${dmTargetIdentity}` : `stream:${streamId}:${topic}`,

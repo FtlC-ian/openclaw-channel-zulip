@@ -22,6 +22,8 @@ const TERMINAL_TTL_MS = 24 * 60 * 60 * 1_000;
 const MAX_TERMINAL_SUFFIX = 512;
 const MAX_BINDINGS = 2_000;
 const MAX_POLL_OPTION_LENGTH = 512;
+const MAX_ADDED_OPTIONS = 64;
+const MAX_ADDED_OPTION_LENGTH = 4096;
 
 type ZulipQuestionConversation =
   | { kind: "dm"; recipient: string }
@@ -39,7 +41,7 @@ type ZulipQuestionBinding = {
   expiresAt: number;
   terminal: boolean;
   resolving: boolean;
-  poll?: { client: ZulipClient; logWarn?: (message: string) => void; expired?: boolean; editQueue?: Promise<void> };
+  poll?: { client: ZulipClient; displayOptions: string[]; addedOptions: Map<string, string>; logWarn?: (message: string) => void; expired?: boolean; editQueue?: Promise<void> };
   restored?: boolean;
   durable?: DurableRecord;
   durableReady?: Promise<void>;
@@ -219,6 +221,14 @@ function pollLine(value: string): string {
   return value.replace(/[\s\x1c-\x1e\x85]+/gu, " ").trim();
 }
 
+function pollAnswerHeading(value: string, sender: string): string {
+  const plain = (text: string) => pollLine(text).replace(/[\\`*_~\[\]<>#!|@]/gu, "");
+  const suffix = ` by ${plain(sender).slice(0, 100)}`;
+  const answer = plain(value);
+  const limit = MAX_TERMINAL_SUFFIX - "Answered: ".length - suffix.length;
+  return `Answered: ${answer.length > limit ? `${answer.slice(0, limit - 1)}…` : answer}${suffix}`;
+}
+
 function pollPresentation(presentation: MessagePresentation | undefined, buttons: QuestionButton[]): { pollHeading: string; pollContext: string; pollOptions: string[] } {
   const guidance = new Set([
     "Reply with the number or option text.",
@@ -315,16 +325,16 @@ function stripExpectedBotMention(text: string, expectedBotMention: string | unde
 
 function parseControlToken(text: string, expectedBotMention?: string):
   | { recognized: false }
-  | { recognized: true; nonce?: string; optionIndex?: number } {
+  | { recognized: true; nonce?: string; optionIndex?: number; addedKey?: string } {
   const trimmed = stripExpectedBotMention(text, expectedBotMention);
   if (!trimmed.startsWith(CONTROL_PREFIX)) {
     return { recognized: false };
   }
-  const match = trimmed.match(/^ocq1:([A-Za-z0-9_-]{22}):([0-3])$/u);
+  const match = trimmed.match(/^ocq1:([A-Za-z0-9_-]{22}):(?:([0-3])|a(\d+,\d+))$/u);
   if (!match || !NONCE_PATTERN.test(match[1] ?? "")) {
     return { recognized: true };
   }
-  return { recognized: true, nonce: match[1], optionIndex: Number(match[2]) };
+  return { recognized: true, nonce: match[1], ...(match[3] ? { addedKey: match[3] } : { optionIndex: Number(match[2]) }) };
 }
 
 type FallbackSelection =
@@ -394,7 +404,11 @@ function resolveFallbackOption(
     const optionValue = binding.optionValues.find(
       (value) => value.trim().toLowerCase() === (binding.restored ? bindingHash(selection.optionText.trim().toLowerCase()) : selection.optionText.trim().toLowerCase()),
     );
-    return optionValue ? { kind: "match", optionValue } : { kind: "none" };
+    if (optionValue) return { kind: "match", optionValue };
+    const displayed = binding.poll?.displayOptions.flatMap((value, index) =>
+      [value, `(${index + 1}) ${value}`].some(text => text.toLowerCase() === selection.optionText.trim().toLowerCase()) ? [index] : []) ?? [];
+    if (displayed.length > 1) return { kind: "invalid" };
+    return displayed.length === 1 ? { kind: "match", optionValue: binding.optionValues[displayed[0]!]! } : { kind: "none" };
   }
   const optionValue = binding.optionValues[selection.optionIndex];
   if (!optionValue) {
@@ -584,7 +598,8 @@ export class ZulipQuestionZformStore {
       terminal: false,
       resolving: false,
       restored: Boolean(params.restoredRecord),
-      ...(params.preparation.pollContent ? { poll: { client: params.client, logWarn: params.logWarn } } : {}),
+      ...(params.preparation.pollContent ? { poll: { client: params.client, logWarn: params.logWarn,
+        displayOptions: params.preparation.pollContent.split("\n").slice(1).map(line => line.replace(/^\([1-4]\) /u, "")), addedOptions: new Map<string, string>() } } : {}),
     };
     this.bindings.set(binding.nonce, binding);
     if (!binding.poll) binding.durableReady = durableBindings.claim(`question:${accountId}:${binding.nonce}`, { kind: "question", accountId, scope: bindingScope(params.client), messageId: sourceMessageId, id: binding.questionId, nonce: binding.nonce, conversation: binding.conversation, senderHash: params.restoredRecord?.senderHash ?? bindingHash(senderId), optionHashes: params.restoredRecord?.optionHashes ?? binding.optionValues.map(value => bindingHash(value.trim().toLowerCase())), expiresAt: binding.expiresAt }, params.restoredRecord?.generation).then(record => { binding.durable = record; });
@@ -678,10 +693,16 @@ export class ZulipQuestionZformStore {
     let data: unknown;
     try { data = JSON.parse(event.content ?? ""); } catch { return; }
     if (!data || typeof data !== "object" || Array.isArray(data)) return;
-    const vote = data as { type?: unknown; key?: unknown; vote?: unknown };
-    if (vote.type !== "vote" || vote.vote !== 1 || typeof vote.key !== "string") return;
-    const match = /^canned,([0-3])$/u.exec(vote.key);
-    if (!match || !binding.optionValues[Number(match[1])]) return;
+    const vote = data as { type?: unknown; key?: unknown; vote?: unknown; idx?: unknown; option?: unknown };
+    const isAdded = vote.type === "new_option";
+    if (isAdded) {
+      if (!Number.isSafeInteger(vote.idx) || (vote.idx as number) < 0 || typeof vote.option !== "string" ||
+          !pollLine(vote.option) || vote.option.length > MAX_ADDED_OPTION_LENGTH) return;
+    } else if (vote.type !== "vote" || vote.vote !== 1 || typeof vote.key !== "string") return;
+    const match = typeof vote.key === "string" ? /^canned,([0-3])$/u.exec(vote.key) : null;
+    const addedKey = isAdded ? `${event.sender_id},${vote.idx}` : vote.key as string;
+    if (!isAdded && !(match && binding.optionValues[Number(match[1])]) &&
+        !(addedKey.startsWith(`${event.sender_id},`) && binding.poll!.addedOptions.has(addedKey))) return;
     try {
       return await boundedPollOperation(params.abortSignal, async signal => {
         const user = await fetchZulipUser(params.client, String(event.sender_id), { signal });
@@ -702,9 +723,15 @@ export class ZulipQuestionZformStore {
               message.display_recipient.length === 2 && message.display_recipient.some(recipient => String(recipient.id) === user.id)
             ? { kind: "dm", recipient: user.email || user.id } : undefined;
         if (!conversation || !conversationsMatch(binding.conversation, conversation)) return;
+        if (binding.terminal || binding.resolving || binding.expiresAt <= Date.now()) return;
+        if (isAdded) {
+          if (!binding.poll!.addedOptions.has(addedKey) && binding.poll!.addedOptions.size < MAX_ADDED_OPTIONS)
+            binding.poll!.addedOptions.set(addedKey, (vote.option as string).trim());
+          return;
+        }
         return { ...message, sender_id: user.id, sender_email: user.email,
           sender_full_name: user.full_name,
-          content: buildControlToken(binding.nonce, Number(match[1])) };
+          content: match ? buildControlToken(binding.nonce, Number(match[1])) : `${CONTROL_PREFIX}${binding.nonce}:a${addedKey}` };
       });
     } catch (error) {
       if (permanentVoteLookupFailure(error)) return;
@@ -778,7 +805,7 @@ export class ZulipQuestionZformStore {
     if (!parsed.recognized) {
       return this.interceptFallback(params);
     }
-    if (!parsed.nonce || parsed.optionIndex === undefined) {
+    if (!parsed.nonce || (parsed.optionIndex === undefined && !parsed.addedKey)) {
       return { recognized: true, status: "rejected", feedback: "That question control is invalid." };
     }
     const binding = this.bindings.get(parsed.nonce);
@@ -799,7 +826,9 @@ export class ZulipQuestionZformStore {
     ) {
       return { recognized: true, status: "rejected", feedback: "That question control is not valid here." };
     }
-    const optionValue = binding.optionValues[parsed.optionIndex];
+    const optionValue = parsed.addedKey
+      ? params.questionVote && binding.poll?.addedOptions.get(parsed.addedKey)
+      : binding.optionValues[parsed.optionIndex!];
     if (!optionValue) {
       return { recognized: true, status: "rejected", feedback: "That question option is invalid." };
     }
@@ -826,7 +855,7 @@ export class ZulipQuestionZformStore {
         return { recognized: true, status: "rejected", feedback: "That question answer was not accepted." };
       }
       this.markTerminal(binding);
-      void this.updatePoll(binding, `Answered: ${optionValue} by ${params.message.senderName || params.message.senderId}`);
+      void this.updatePoll(binding, pollAnswerHeading(optionValue, params.message.senderName || params.message.senderId));
       return { recognized: true, status: "answered", optionValue: result.optionValue };
     } catch (error) {
       this.failedSettlement(binding);
@@ -931,7 +960,7 @@ export class ZulipQuestionZformStore {
         return { recognized: true, status: "rejected", feedback: "That question answer was not accepted." };
       }
       this.markTerminal(binding);
-      void this.updatePoll(binding, `Answered: ${optionValue} by ${params.message.senderName || params.message.senderId}`);
+      void this.updatePoll(binding, pollAnswerHeading(optionValue, params.message.senderName || params.message.senderId));
       return { recognized: true, status: "answered", optionValue: result.optionValue };
     } catch (error) {
       this.failedSettlement(binding);

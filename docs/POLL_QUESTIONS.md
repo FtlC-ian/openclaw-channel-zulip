@@ -1,5 +1,90 @@
 # Phase 1 native poll questions
 
+## Add-option answers and displayed-text replies (#149 / #162)
+
+Structural constraints: poll bindings remain memory-only; new options cannot mutate
+canonical `optionValues` or zform behavior. Source/user lookups keep their existing
+deadline and error classification. Only a vote enters the monitor's existing
+authorization path; recording an option never settles or dispatches a user turn.
+The ordered submessage loop awaits recording before processing the next vote.
+No queue acknowledgement, ingress, broker, dependency or core API changes.
+
+- An authenticated expected sender's `new_option` records `<sender_id>,<idx>` on
+  that live, account/realm/conversation/source-checked poll. Only that same sender's
+  `vote:1` on the recorded key can submit it. Options authored by somebody else
+  remain ignored even when the expected sender votes: accepting third-party text
+  would lose the requested provenance of a personally authored Other answer.
+- Each binding retains at most 64 added options, each at most 4,096 UTF-16 code
+  units. Empty/whitespace-only and oversized options are ignored, not silently
+  truncated into different answers. Duplicate keys retain their original text.
+  Answers preserve the authored text, trimmed; only the heading is whitespace-
+  normalized, stripped of markdown/mention delimiters and capped at 512 characters
+  including `Answered: ` and ` by <name>`. Names are capped at 100 characters.
+- A new option alone and unvotes never answer. Added votes use the same resolving,
+  terminal, deadline, late-authorizer and retry handling as canned votes. Internal
+  added-option controls require monitor vote provenance and cannot be typed to
+  bypass it. Gateway settlement remains the cross-surface first-answer arbiter.
+- Poll typed replies matching the actual capped display text (`label: description`),
+  case-insensitively, with or without its exact `(N) ` prefix, select the canonical
+  value. Ambiguous identical displays require the prefix. Existing canonical label,
+  numeric, zform and ordinary free-text inbound behavior remains unchanged.
+  Malformed presentation option blocks retain the label-only fallback.
+
+### Free-text settlement evidence (pinned OpenClaw 2026.9.6)
+
+The SDK **does** support the existing free-text write; `customInput:true` is only
+the transition that retains the question for later typing, not a settlement API.
+Inspection paths below are under the checkout's `node_modules/openclaw/dist/`:
+
+1. `gateway-question-D6Akq99v.mjs:238–243` normalizes a typed non-option answer to
+   its trimmed text when `isOther` is true. Lines 436–445 serialize that answer
+   through `buildAgentQuestionAnswers` into `question.resolve`.
+2. `gateway-question-dispatch-DH-pccWf.mjs:25–26` constructs
+   `{answers:{[questionId]:[text]}}` for that typed path.
+3. `question-gateway-runtime-BkHZrpr2.mjs:56–66` forwards an explicit `optionValue`
+   verbatim into exactly that same `question.resolve` answers shape, after calling
+   the supplied authorizer. It does not require an explicit value to be a declared
+   option. `question-manager-qGFSWUta.mjs:239–257` trims/canonicalizes values and
+   rejects unknown options only when `isOther` is false. Core remains the owner of
+   that permission and first-wins settlement.
+4. `src/zulip/question-zform.ts:829–846` selects the recorded trimmed text and uses
+   that existing SDK writer. No invented `freeText`, custom RPC or ordinary-agent
+   dispatch is used for a poll tap.
+
+### Test-value gate
+
+`test-value-audit` was searched and explicitly requested; it is unavailable to
+this agent. Manual contract ledger:
+
+| Contract / credible regression | Primary owner and overlap disposition | Evidence |
+| --- | --- | --- |
+| Added text is submitted only after its author's affirmative vote | Store public readVote → intercept boundary, HTTP source/user checks and SDK arguments; replaces obsolete assertion that new_option never performs lookups | Trimmed BBQ answers once; new_option/unvote alone makes no call; unknown user keys still ignored |
+| Current policy, sender and source scope cannot be bypassed | Existing outbound → real monitor policy matrix extended with poll-added, not a new authorization harness; store owns distinct account/realm/conversation/source-author provenance | Stream/DM permitted; revoked pairing, group allowlist, command access, disabled DM/group never settle or dispatch; third-party/non-authorized additions/votes ignored |
+| First answer wins and terminal/expired controls are inert | Store deferred SDK races in both directions with canned and typed answers, plus fake-clock expiry; existing Gateway result tests retain terminal/denied/error ownership | One settlement and terminal edit; no later added vote can write |
+| Text bounds and safe heading preserve the actual answer | Store entry points and actual edit HTTP body, no exported helper | Markdown/newlines/long accepted text unchanged in SDK argument but safe bounded heading; 65th option and >4096-unit text ignored |
+| Displayed descriptions map to canonical values without ambiguous choice | Existing description fixture expanded with both displayed forms; duplicate-label fixture proves prefix disambiguation | Canonical Staging/Production SDK argument; malformed block retains label-only fallback |
+| Ack-prefix, bounded deadlines, classification and zform compatibility | Existing full suites remain primary owners; no duplicated storage/deadline suite | Full verification below |
+
+Baseline proof uses unchanged production from `6420718e81b7e1f32faac8d22cad2e33f49c2e09`
+with the new tests. Negative safety cases and the malformed fallback already pass
+baseline by design; they are preservation contracts, not fabricated regressions.
+No new public or test-only seam was added. Checked production prepare/register,
+readVote, recognizes/intercept, send and monitor callers; token parsing remains
+private. Transport/SDK doubles prove plugin requests, not live UI or core resumption.
+Live smoke and any independent review remain parent-owned; no reviewer was arranged.
+
+Verification receipts: logs `zulip149-added-{red-final,focused,full,build}.log`
+under `/Volumes/WorkingSpace/openclaw/tmp`. All commands use that `TMPDIR` and
+dependencies copied with `cp -cR` from the previous poll worktree. No install,
+push, external comment, configuration change or deployment.
+
+Final fail-before: **16 failed / 368 passed** across the store and monitor files
+against unchanged `6420718` production (exit 1). Final green: **42 Vitest files /
+1,286 tests**, **15/15 Node script tests**; build passed TypeScript, manifest
+consistency and **36 SDK specifiers**; `git diff --check` passed. The earlier
+focused green log has 383 tests, before the final duplicate-display fixture;
+the full green log includes all 384 store/monitor cases.
+
 ## Structural constraints (before implementation)
 
 - Gateway `questionGatewayRuntime.resolveOption` owns question/session settlement;

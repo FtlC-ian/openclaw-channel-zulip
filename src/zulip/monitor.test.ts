@@ -2948,7 +2948,7 @@ describe("reaction continuation ingress", () => {
     expect(state.core.channel.reply.dispatchReplyWithBufferedBlockDispatcher).not.toHaveBeenCalled();
   });
 
-  describe.each(["native", "mobile", "poll"] as const)("real outbound to inbound %s question controls", (form) => {
+  describe.each(["native", "mobile", "poll", "poll-added"] as const)("real outbound to inbound %s question controls", (form) => {
     it.each([
       { policy: "allowed stream", dm: false, allowed: true },
       { policy: "allowed DM", dm: true, allowed: true },
@@ -2962,14 +2962,16 @@ describe("reaction continuation ingress", () => {
       const { runWithZulipQuestionDeliveryContext, zulipQuestionZformStore } = await import("./question-zform.js");
       const questionId = "ask_0123456789abcdef0123456789abcdef";
       const sender = "user8@zlp.pubnerd.app";
+      const isPoll = form === "poll" || form === "poll-added";
+      const expectedAnswer = form === "poll-added" ? "BBQ" : "Production";
       zulipQuestionZformStore.clear();
-      questionRuntimeMocks.resolveOption.mockReset().mockResolvedValue({ status: "answered", questionId, optionValue: "Production" });
+      questionRuntimeMocks.resolveOption.mockReset().mockResolvedValue({ status: "answered", questionId, optionValue: expectedAnswer });
       questionRuntimeMocks.registerChannelDelivery.mockClear();
       state.account.config.allowFrom = [sender];
       state.account.config.groupAllowFrom = [sender];
       state.account.config.dmPolicy = "pairing";
       state.account.config.groupPolicy = "allowlist";
-      if (form === "poll") state.account.config.questions = { widget: "poll" };
+      if (isPoll) state.account.config.questions = { widget: "poll" };
       state.pairingAllowFrom = [sender];
       state.client.request.mockReset().mockImplementation(async (path, options) => {
         if (path === "/users/me/subscriptions?include_all_public_streams=true") {
@@ -3002,7 +3004,7 @@ describe("reaction continuation ingress", () => {
         }, () => sendMessageZulip(dm ? `user:${sender}` : "stream:debbie:zulip-plugin-pr", "Choose one", {
           cfg: state.core.config,
           channelData: { askUser: { questionId, optionValues: ["Staging", "Production"] } },
-          presentation: { blocks: [...(form === "poll" ? [
+          presentation: { blocks: [...(isPoll ? [
             { type: "text" as const, text: "Where should this deploy?" },
             { type: "text" as const, text: "- Staging\n- Production\n\nReply with the number or option text." },
             { type: "text" as const, text: "Choose carefully: production is live." },
@@ -3018,7 +3020,7 @@ describe("reaction continuation ingress", () => {
         const posted = state.client.request.mock.calls.filter(([path]) => path === "/messages").at(-1)!;
         const body = new URLSearchParams(posted[1]!.body);
         const widget = body.has("widget_content") ? JSON.parse(body.get("widget_content")!) : undefined;
-        if (form === "poll") {
+        if (isPoll) {
           const messages = state.client.request.mock.calls.filter(([path]) => path === "/messages");
           expect(messages).toHaveLength(2);
           expect(new URLSearchParams(messages[0][1]!.body).get("content")).toBe("Choose carefully: production is live.");
@@ -3043,27 +3045,28 @@ describe("reaction continuation ingress", () => {
         }
         state.sendMessageZulip.mockClear();
         state.client.request.mockClear();
-        state.pollResponses = [{ result: "success", events: [1, 2].map((id) => form === "poll" ? {
+        state.pollResponses = [{ result: "success", events: [1, 2, ...(form === "poll-added" ? [3] : [])].map((id) => isPoll ? {
           id, type: "submessage", message_id: 9100, sender_id: 8, msg_type: "widget",
-          content: JSON.stringify({ type: "vote", key: "canned,1", vote: 1 }),
+          content: JSON.stringify(form === "poll-added" && id === 1 ? { type: "new_option", idx: 1, option: "BBQ" }
+            : { type: "vote", key: form === "poll-added" ? "8,1" : "canned,1", vote: 1 }),
         } : {
           id, type: "message", message: { ...(dm ? makePrivateMessage(++state.nextQuestionMessageId) : makeChannelMessage(++state.nextQuestionMessageId)), content },
         }) }];
         await runMonitorOnce();
         expect(questionRuntimeMocks.resolveOption).toHaveBeenCalledTimes(allowed ? 1 : 0);
-        if (allowed) expect(questionRuntimeMocks.resolveOption).toHaveBeenCalledWith(expect.objectContaining({ questionId, optionValue: "Production" }));
+        if (allowed) expect(questionRuntimeMocks.resolveOption).toHaveBeenCalledWith(expect.objectContaining({ questionId, optionValue: expectedAnswer }));
         expect(state.core.channel.inbound.buildContext).not.toHaveBeenCalled();
         expect(state.core.channel.reply.dispatchReplyWithBufferedBlockDispatcher).not.toHaveBeenCalled();
         expect(state.upsertPairingRequest).not.toHaveBeenCalled();
         if (!allowed) {
           expect(state.sendMessageZulip).not.toHaveBeenCalled();
-          if (form !== "poll") expect(state.client.request).not.toHaveBeenCalled();
+          if (!isPoll) expect(state.client.request).not.toHaveBeenCalled();
           expect(state.client.request.mock.calls.filter(([path]) => path === "/submessage")).toHaveLength(0);
-        } else if (form === "poll") {
+        } else if (isPoll) {
           const edits = state.client.request.mock.calls.filter(([path]) => path === "/submessage");
           expect(edits).toHaveLength(1);
           const edit = new URLSearchParams(edits[0][1]!.body);
-          expect(JSON.parse(edit.get("content")!)).toEqual({ type: "question", question: "Answered: Production by Alice" });
+          expect(JSON.parse(edit.get("content")!)).toEqual({ type: "question", question: `Answered: ${expectedAnswer} by Alice` });
           expect(state.deleteZulipMessage).not.toHaveBeenCalled();
           expect(state.client.request.mock.calls.some(([path]) => path === "/messages")).toBe(false);
         } else {

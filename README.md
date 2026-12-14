@@ -457,7 +457,8 @@ Place these settings under `channels.zulip` or a specific account. Engagement is
 off unless `enabled` is true. After an authorized sender mentions the bot (or
 uses the effective onchar prefix), subsequent authorized messages in that topic
 need no fresh mention or prefix. The idle TTL defaults to 30 minutes (range
-1–1440) and resets when each turn is submitted for dispatch, not on bot replies.
+1–1440) and resets synchronously when a first-time live turn passes the stream
+gate, before admission, media, or history work. Bot replies do not reset it.
 Use `scope: "sender"` to follow only the addressed sender **within that topic**;
 the default `"topic"` permits other authorized participants too. Other streams,
 topics, accounts, and DMs are unaffected.
@@ -473,10 +474,14 @@ Engagement only relaxes mention/prefix gates: group policy, allowlists, stream
 activation, and topic filters are checked for every message. Unauthorized
 messages neither start nor extend it. Question/approval controls are still
 intercepted and do not extend the window. Reaction continuations retain their
-normal policy checks; they may use/refresh an existing window but cannot start
-one. Ordinary unaddressed `onmessage` traffic does not start a window either.
+normal policy checks and may use an existing window, but never start or refresh
+one. Durable replays and retries likewise never start, refresh, or stop a window.
+Older addresses cannot reopen a window after its recorded stop or idle expiry.
+Ordinary unaddressed `onmessage` traffic does not start a window either.
 State is in memory per monitor, resets on restart, prunes expired entries on
 access, and is capped at 1,000 windows with least-recently-refreshed eviction.
+It also retains at most 1,000 closure timestamps and 10,000 live message IDs to
+reject stale or duplicate activation without unbounded memory growth.
 
 ### Message action tiers
 

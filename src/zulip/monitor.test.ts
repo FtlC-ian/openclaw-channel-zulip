@@ -3966,7 +3966,7 @@ describe("reaction continuation ingress", () => {
           step.before?.();
           expected = step.dispatches;
           return { result: "success", events: [{ id: ++nextId, ...(step.event ?? { type: "message", message: {
-            ...makeChannelMessage(nextId), content: step.content, ...(step.patch ?? {}),
+            ...makeChannelMessage(nextId), timestamp: Math.floor(now / 1000), content: step.content, ...(step.patch ?? {}),
           } }), }] };
         });
       }
@@ -3994,6 +3994,79 @@ describe("reaction continuation ingress", () => {
         { content: "expired", elapsed: 30 * 60_000, dispatches: 3 },
       ]);
     });
+    it("opens engagement before the addressing turn finishes durable admission", async () => {
+      configure();
+      enableDurableInboundJournal();
+      state.autoAbort = false;
+      const controller = new AbortController();
+      const queue = state.core.state.openChannelIngressQueue({ accountId: "default" });
+      const enqueue = queue.enqueue.getMockImplementation()!;
+      let release!: () => void;
+      const blocked = new Promise<void>(resolve => { release = resolve; });
+      let entered!: () => void;
+      const admissionStarted = new Promise<void>(resolve => { entered = resolve; });
+      queue.enqueue.mockImplementationOnce(async (...args: any[]) => {
+        entered();
+        await blocked;
+        return enqueue(...args);
+      });
+      const addressed = { ...makeChannelMessage(++nextId), flags: ["mentioned"] };
+      const followup = makeChannelMessage(++nextId);
+      state.pollResponses = [{ events: [addressed, followup].map((message, index) => ({ id: index + 1, type: "message", message })) }];
+      const running = runMonitorOnce(controller);
+      try {
+        await admissionStarted;
+        await vi.waitFor(() => expect(state.core.channel.groups.resolveRequireMention).toHaveBeenCalledTimes(2));
+        expect(state.core.channel.inbound.dispatch).not.toHaveBeenCalled();
+        release();
+        await vi.waitFor(() => expect(state.core.channel.inbound.dispatch).toHaveBeenCalledTimes(2));
+        expect(state.core.channel.inbound.dispatch.mock.calls.map(([input]) => input.ctxPayload.MessageSid))
+          .toEqual(expect.arrayContaining([String(addressed.id), String(followup.id)]));
+      } finally {
+        release();
+        controller.abort();
+        await running;
+      }
+    });
+    it.each(["stop", "expiry"])("durable retries cannot reopen engagement after %s", async closure => {
+      configure({ idleTtlMinutes: 1 });
+      const { createZulipDurableInboundMessageId } = await import("./durable-receive.js");
+      const id = ++nextId;
+      const durableId = createZulipDurableInboundMessageId({ identity: testDurableIdentity(), accountId: "default", messageId: String(id) });
+      enableDurableInboundJournal({ completedLookupFailureIds: [durableId] });
+      let releaseReplay!: () => void;
+      const replayAllowed = new Promise<void>(resolve => { releaseReplay = resolve; });
+      fetchZulipStreamMock.mockImplementationOnce(async () => {
+        await replayAllowed;
+        return { id: "4", name: "debbie" };
+      });
+      const patch = { id, flags: ["mentioned"], timestamp: Math.floor(Date.now() / 1000) };
+      try {
+        await sequence([
+          { content: "hello", patch: { flags: ["mentioned"] }, dispatches: 1 },
+          { content: "retry address", patch, dispatches: 1 },
+          { content: closure === "stop" ? "/unlisten" : "expired", elapsed: closure === "stop" ? 1000 : 60_000, dispatches: 1 },
+          { content: "release replay", dispatches: 2, before: releaseReplay },
+          { content: "must remain closed", dispatches: 2 },
+        ]);
+        expect(fetchZulipStreamMock).toHaveBeenCalledWith(state.client, "4");
+      } finally { releaseReplay(); }
+    });
+    it.each(["stop", "expiry"])("stale live redelivery cannot reopen engagement after %s", async closure => {
+      configure({ idleTtlMinutes: 1 });
+      enableDurableInboundJournal();
+      const id = ++nextId;
+      const patch = { id, flags: ["mentioned"], timestamp: Math.floor(Date.now() / 1000) };
+      await sequence([
+        { content: "hello", patch, dispatches: 1 },
+        { content: closure === "stop" ? "/unlisten" : "expired", elapsed: closure === "stop" ? 0 : 60_000, dispatches: 1 },
+        { content: "duplicate hello", patch, dispatches: 1 },
+        { content: "must remain closed", dispatches: 1 },
+        { content: "old address with unseen ID", patch: { flags: ["mentioned"], timestamp: patch.timestamp - 1 }, dispatches: 2 },
+        { content: "still closed", dispatches: 2 },
+      ]);
+    });
+
     it("is disabled by default", async () => {
       configure();
       delete state.account.config.engagement;
@@ -4098,7 +4171,7 @@ describe("reaction continuation ingress", () => {
         expect(questionRuntimeMocks.resolveOption).toHaveBeenCalledTimes(finalizeDuringAdmission ? 0 : 1);
       } finally { intercept.mockRestore(); store.clear(); }
     });
-    it("reaction continuations can follow engagement but cannot start or refresh it for unauthorized users", async () => {
+    it("reaction continuations can follow engagement but never start or refresh it", async () => {
       configure({ idleTtlMinutes: 1 });
       state.account.config.streamOverrides = { "4": { chatmode: "onchar", oncharPrefixes: ["$"] } };
       enableDurableInboundJournal();
@@ -4117,9 +4190,9 @@ describe("reaction continuation ingress", () => {
         { content: "not engaged", dispatches: 0 },
         { content: "$ hello", dispatches: 1 },
         { content: "", event: reaction(123), elapsed: 59_000, dispatches: 2 },
-        { content: "extended by reaction", elapsed: 1000, dispatches: 3 },
-        { content: "", event: reaction(666), elapsed: 59_000, dispatches: 3 },
-        { content: "expired", elapsed: 1000, dispatches: 3 },
+        { content: "not extended by reaction", elapsed: 1000, dispatches: 2 },
+        { content: "", event: reaction(666), elapsed: 59_000, dispatches: 2 },
+        { content: "expired", elapsed: 1000, dispatches: 2 },
       ]);
     });
   });

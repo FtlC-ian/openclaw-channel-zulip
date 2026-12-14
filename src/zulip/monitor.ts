@@ -1118,6 +1118,16 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
       !(shouldRequireMention && !mentionedForControl(control)) && Boolean(bodyText);
     if (!earlyAction && !endsEngagement && !passesMessageGates(isControlCommand)) return;
 
+    const liveEngagementTurn = engagementKey !== undefined && !options.replay &&
+      !options.preserveOnly && !options.questionVote && !message.reactionTriggerKey &&
+      engagement.claimLiveMessage(messageId);
+    if (liveEngagementTurn && !earlyAction && !endsEngagement &&
+        (wasMentioned || oncharTriggered || engagedFollowUp()) &&
+        typeof message.timestamp === "number" && Number.isFinite(message.timestamp)) {
+      engagement.refresh(engagementKey!, (engagementConfig?.idleTtlMinutes ?? 30) * 60_000,
+        Date.now(), message.timestamp * 1000);
+    }
+
     if (options.acceptInbound) {
       const admission = await options.acceptInbound();
       if (admission === "deferred") return DEFERRED_INBOUND_MESSAGE;
@@ -1181,7 +1191,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
     }
 
     if (endsEngagement) {
-      engagement.end(engagementKey!);
+      if (liveEngagementTurn) engagement.end(engagementKey!);
       return;
     }
     const ordinaryControlCommand = allowTextCommands && hasOrdinaryControlCommand;
@@ -2066,9 +2076,6 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
       | undefined;
     try {
       options.releaseSlot?.();
-      if (engagementKey && ((!message.reactionTriggerKey && (wasMentioned || oncharTriggered)) || engagedFollowUp())) {
-        engagement.refresh(engagementKey, (engagementConfig?.idleTtlMinutes ?? 30) * 60_000);
-      }
       const turnResult = await subagentContext.run(() =>
         core.channel.inbound.dispatch({
           cfg,

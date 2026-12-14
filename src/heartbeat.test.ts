@@ -15,6 +15,8 @@ function setup(accountId = "default") {
   const wire: Array<{ url: string; body: URLSearchParams }> = [];
   const fetchImpl = vi.fn<typeof fetch>(async (url, init) => {
     wire.push({ url: String(url), body: new URLSearchParams(String(init?.body ?? "")) });
+    if (String(url).endsWith("/users/me")) return Response.json({ result: "success", user_id: 999, email: "bot@test" });
+    if (String(url).endsWith("/users/7")) return Response.json({ result: "success", user: { user_id: 7, email: "person@test" } });
     return Response.json({ result: "success", members: [{ user_id: 7, email: "person@test" }], subscriptions: [{ stream_id: 42, name: "Engineering" }] });
   });
   const client = createZulipClient({ baseUrl: accountId === "default" ? "https://zulip.test" : "https://other.test", email: "bot@test", apiKey: "fixture", fetchImpl });
@@ -31,6 +33,26 @@ afterEach(async () => {
 });
 
 describe("Zulip heartbeat transport", () => {
+  it("sends group DM typing to the entire canonical recipient set", async () => {
+    const subject = setup();
+    await heartbeat.sendTyping!(params("user:group:9,8,9,999"));
+    await heartbeat.clearTyping!(params("dm:group:8,9"));
+    expect(subject.typing()).toEqual([
+      { op: "start", type: "direct", to: "[8,9]" },
+      { op: "stop", type: "direct", to: "[8,9]" },
+    ]);
+    expect(subject.wire.filter(call => !call.url.endsWith("/users/me"))).toHaveLength(2);
+  });
+  it("collapses self-inclusive group DM typing to the ordinary 1:1 route", async () => {
+    const subject = setup();
+    await heartbeat.sendTyping!(params("user:group:7,999"));
+    await heartbeat.clearTyping!(params("user:person@test"));
+    expect(subject.typing()).toEqual([
+      { op: "start", type: "direct", to: "[7]" },
+      { op: "stop", type: "direct", to: "[7]" },
+    ]);
+  });
+
   it("readiness follows registration, poll health, identity, removal, abort and replacement generations", async () => {
     expect((await heartbeat.checkReady!({ cfg })).ok).toBe(false);
     const first = setup();
@@ -143,6 +165,40 @@ describe("Zulip heartbeat transport", () => {
     finish(Response.json({ result: "success", members: [{ user_id: 7, email: "person@test" }] }));
     await pending;
     expect(subject.typing()).toHaveLength(0);
+  });
+
+  it.each([
+    { target: "user:group:8,9,999", clear: "dm:group:8,9", recipients: "[8,9]" },
+    { target: "user:group:7,999", clear: "user:person@test", recipients: "[7]" },
+  ])("clear of $clear seals a pending self lookup for $target", async ({ target, clear, recipients }) => {
+    const subject = setup();
+    let finish!: (response: Response) => void;
+    subject.fetchImpl.mockImplementationOnce(async () => new Promise(resolve => { finish = resolve; }));
+    const pending = heartbeat.sendTyping!(params(target));
+    await vi.waitFor(() => expect(subject.fetchImpl).toHaveBeenCalledTimes(1));
+    expect(String(subject.fetchImpl.mock.calls[0][0])).toMatch(/\/users\/me$/);
+    await heartbeat.clearTyping!(params(clear));
+    finish(Response.json({ result: "success", user_id: 999, email: "bot@test" }));
+    await pending;
+    expect(subject.typing()).toEqual([]);
+    await heartbeat.sendTyping!(params(target));
+    await heartbeat.clearTyping!(params(clear));
+    expect(subject.typing()).toEqual([
+      { op: "start", type: "direct", to: recipients },
+      { op: "stop", type: "direct", to: recipients },
+    ]);
+  });
+
+  it("clearing an unrelated route does not cancel group DM canonicalization", async () => {
+    const subject = setup();
+    let finish!: (response: Response) => void;
+    subject.fetchImpl.mockImplementationOnce(async () => new Promise(resolve => { finish = resolve; }));
+    const pending = heartbeat.sendTyping!(params("user:group:8,9,999"));
+    await vi.waitFor(() => expect(subject.fetchImpl).toHaveBeenCalledTimes(1));
+    await heartbeat.clearTyping!(params("user:person@test"));
+    finish(Response.json({ result: "success", user_id: 999, email: "bot@test" }));
+    await pending;
+    expect(subject.typing()).toEqual([{ op: "start", type: "direct", to: "[8,9]" }]);
   });
 
   it("cancellation after a late start settles sends a compensating stop", async () => {

@@ -19,6 +19,7 @@ import { prependZulipRoutingNotice, resolveZulipSendDestination, type ZulipRouti
 import {
   createZulipClient,
   normalizeZulipBaseUrl,
+  resolveZulipPrivateRecipient,
   resolveZulipStreamId,
   sendZulipPrivateMessage,
   sendZulipStreamMessage,
@@ -278,6 +279,9 @@ export async function sendMessageZulip(
         client, to: normalizedTarget.normalized, topic: opts.topic, accountId: account.accountId, config: account.config,
       });
   if (fallback) logger.warn?.("zulip routing fallback", fallback);
+  if (target.kind === "user" && target.email.startsWith("group:")) {
+    target.email = await resolveZulipPrivateRecipient(client, target.email);
+  }
   const questionDeliveryContext = getZulipQuestionDeliveryContext();
   const questionPreparation = questionDeliveryContext
     ? zulipQuestionZformStore.prepare({

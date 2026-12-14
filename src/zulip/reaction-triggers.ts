@@ -58,7 +58,7 @@ export async function buildReactionContinuation(params: {
   if (target.type !== "stream" && target.type !== "private") return;
   if (target.type === "private") {
     const recipients = target.display_recipient;
-    if (!Array.isArray(recipients) || recipients.length !== 2 ||
+    if (!Array.isArray(recipients) || recipients.length < 2 ||
         !recipients.some(recipient => String(recipient.id) === String(event.user_id))) return;
   }
   const text = config.reactionTriggers.message?.trim() || "Go ahead.";

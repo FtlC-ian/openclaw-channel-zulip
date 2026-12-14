@@ -881,6 +881,28 @@ describe("native poll question bindings", () => {
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
+  it("resolves a group DM poll only in its participant conversation and for its authorized sender", async () => {
+    const preparation = store.prepare(payload(), "poll")!;
+    store.register({ preparation, accountId: "default", conversation: { kind: "dm", recipient: "group:8,9" },
+      authorizedSenderId: identity.email, sourceMessageId: "9001", sourceText: "", client });
+    target = { ...target, type: "private", display_recipient: [
+      { id: 999, email: "bot@example.test", full_name: "Bot" },
+      { id: 9, email: "other@example.test", full_name: "Other" },
+      { id: 8, email: identity.email, full_name: "Alice" },
+    ] };
+    identity.email = "other@example.test";
+    expect(await store.readVote({ event: event({ sender_id: 9 }), accountId: "default", client, botUserId: "999" })).toBeUndefined();
+    identity.email = "alice@example.test";
+    target.display_recipient[1].id = 10;
+    expect(await store.readVote({ event: event(), accountId: "default", client, botUserId: "999" })).toBeUndefined();
+    target.display_recipient[1].id = 9;
+    const message = await store.readVote({ event: event(), accountId: "default", client, botUserId: "999" });
+    expect(message).toBeDefined();
+    expect(await store.intercept({ cfg: {}, questionVote: true, message: { accountId: "default",
+      conversation: { kind: "dm", recipient: "group:8,9" }, senderId: identity.email, text: message!.content! } }))
+      .toMatchObject({ status: "answered", optionValue: "Production" });
+  });
+
   it("rejects group DMs instead of confusing their participant identity with a bound direct conversation", async () => {
     const preparation = store.prepare(payload(), "poll")!;
     store.register({ preparation, accountId: "default", conversation: { kind: "dm", recipient: identity.email },

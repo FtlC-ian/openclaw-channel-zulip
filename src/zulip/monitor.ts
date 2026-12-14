@@ -1,5 +1,6 @@
 import { startZulipApprovalObserver, stripLeadingZulipApprovalBotMention, TARGET_TTL_MS, zulipApprovalReactions } from "./approval-reactions.js";
 import { resolveZulipApprovers } from "../approval-auth.js";
+import { resolveZulipDirectConversation } from "./direct-message.js";
 import { zulipProgressCards } from "./progress-card.js";
 import { fetchTopicHistory, resolveTopicHistoryConfig, shouldFetchTopicHistory } from "./topic-history.js";
 import { startDurableBindings, durableBindings, bindingScope, type DurableRecord } from "./durable-bindings.js";
@@ -908,7 +909,8 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
     const isDM = message.type === "private";
     const kind = isDM ? "dm" : "channel";
     const chatType = isDM ? "direct" : "channel";
-    const dmTargetIdentity = senderEmail || senderUserId;
+    const dmConversation = isDM ? resolveZulipDirectConversation(message, { id: String(botUserId), email: botEmail }) : undefined;
+    const dmTargetIdentity = dmConversation?.recipient ?? senderIdentity;
 
     let streamName = "";
     let streamId = "";
@@ -1862,7 +1864,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
     });
 
     const typingParams = isDM
-      ? { op: "start" as const, type: "direct" as const, to: [Number(message.sender_id)] }
+      ? { op: "start" as const, type: "direct" as const, to: dmConversation!.userIds }
       : streamId
         ? { op: "start" as const, type: "stream" as const, streamId: Number(streamId), topic }
         : null;
@@ -1883,7 +1885,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
         logTypingFailure({
           log: logVerboseMessage,
           channel: "zulip",
-          target: isDM ? senderIdentity : `stream:${streamId}:${topic}`,
+          target: isDM ? dmTargetIdentity : `stream:${streamId}:${topic}`,
           error: err,
         });
       },
@@ -1891,7 +1893,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
         logTypingFailure({
           log: logVerboseMessage,
           channel: "zulip",
-          target: isDM ? senderIdentity : `stream:${streamId}:${topic}`,
+          target: isDM ? dmTargetIdentity : `stream:${streamId}:${topic}`,
           error: err,
         });
       },

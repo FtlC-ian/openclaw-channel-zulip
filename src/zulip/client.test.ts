@@ -16,6 +16,8 @@ import {
   fetchZulipMessages,
   registerZulipQueue,
   fingerprintZulipQueueRegistration,
+  getZulipEditLimit,
+  setZulipEditLimit,
   zulipQueueRegistrationBody,
   removeZulipReaction,
   searchZulipMessages,
@@ -89,6 +91,17 @@ describe("resource ID validation", () => {
 });
 
 describe("registerZulipQueue", () => {
+  it("isolates edit limits by account and normalized realm and clears unknown values", () => {
+    setZulipEditLimit("limit-a", "https://realm.test/", null);
+    setZulipEditLimit("limit-b", "https://realm.test", 180);
+    setZulipEditLimit("limit-a", "https://other.test", 300);
+    expect(getZulipEditLimit("limit-a", "https://realm.test")).toBeNull();
+    expect(getZulipEditLimit("limit-b", "https://realm.test/")).toBe(180);
+    expect(getZulipEditLimit("limit-a", "https://other.test/")).toBe(300);
+    setZulipEditLimit("limit-a", "https://realm.test", undefined);
+    expect(getZulipEditLimit("limit-a", "https://realm.test/")).toBeUndefined();
+    expect(getZulipEditLimit("limit-b", "https://realm.test")).toBe(180);
+  });
   it("keeps the 2026.12.0 queue fingerprint independent of fetch-only fields", () => {
     const params = { eventTypes: ["message", "reaction"] };
     const body = zulipQueueRegistrationBody(params);
@@ -103,7 +116,7 @@ describe("registerZulipQueue", () => {
     const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(jsonResponse({ result: "success", queue_id: "q", realm_message_content_edit_limit_seconds: limit }));
     const client = createZulipClient({ baseUrl: "https://zulip.example.test", email: "bot@example.test", apiKey: "test", fetchImpl });
     await registerZulipQueue(client, { eventTypes: ["message"] });
-    expect(client.realmMessageContentEditLimitSeconds).toBe(expected);
+    expect(getZulipEditLimit("default", client.baseUrl)).toBe(expected);
     expect(JSON.parse(new URLSearchParams(String(fetchImpl.mock.calls[0][1]?.body)).get("fetch_event_types")!)).toContain("realm");
   });
   it("fingerprints actual registration parameters, canonicalizing event types but not local stream policy", () => {

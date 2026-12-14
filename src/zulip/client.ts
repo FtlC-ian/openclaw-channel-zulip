@@ -7,13 +7,29 @@ export type ZulipClient = {
   fetchImpl: typeof fetch;
   request: <T>(path: string, init?: RequestInit) => Promise<T>;
   log?: ZulipRequestLogger;
-  realmMessageContentEditLimitSeconds?: number | null;
 };
 
 const ZULIP_EDIT_WINDOW_MARGIN_SECONDS = 60;
+const zulipEditLimits = new Map<string, number | null>();
 
-export function shouldHandoffZulipMessage(client: ZulipClient, createdAt: number | undefined): boolean {
-  const limit = client.realmMessageContentEditLimitSeconds;
+function editLimitKey(accountId: string, baseUrl: string): string {
+  return JSON.stringify([accountId, normalizeZulipBaseUrl(baseUrl)]);
+}
+
+export function setZulipEditLimit(accountId: string, baseUrl: string, limit: number | null | undefined): void {
+  const key = editLimitKey(accountId, baseUrl);
+  zulipEditLimits.delete(key);
+  if (limit === undefined) return;
+  if (zulipEditLimits.size >= 1000) zulipEditLimits.delete(zulipEditLimits.keys().next().value!);
+  zulipEditLimits.set(key, limit);
+}
+
+export function getZulipEditLimit(accountId: string, baseUrl: string): number | null | undefined {
+  return zulipEditLimits.get(editLimitKey(accountId, baseUrl));
+}
+
+export function shouldHandoffZulipMessage(accountId: string, baseUrl: string, createdAt: number | undefined): boolean {
+  const limit = getZulipEditLimit(accountId, baseUrl);
   if (limit === null || createdAt === undefined) return false;
   const seconds = limit ?? 600;
   if (seconds <= 2 * ZULIP_EDIT_WINDOW_MARGIN_SECONDS) return false;
@@ -486,7 +502,7 @@ export function fingerprintZulipQueueRegistration(params: ZulipQueueRegistration
   return createHash("sha256").update(body.toString()).digest("hex");
 }
 
-export async function registerZulipQueue(client: ZulipClient, params: ZulipQueueRegistration
+export async function registerZulipQueue(client: ZulipClient, params: ZulipQueueRegistration, accountId = "default"
 ): Promise<{ queueId: string; lastEventId: number; idleTimeoutSeconds?: number }> {
   const body = zulipQueueRegistrationBody(params);
 
@@ -497,7 +513,7 @@ export async function registerZulipQueue(client: ZulipClient, params: ZulipQueue
   if (!payload.queue_id) {
     throw new Error("Zulip /register missing queue_id");
   }
-  client.realmMessageContentEditLimitSeconds = zulipEditLimit(payload.realm_message_content_edit_limit_seconds);
+  setZulipEditLimit(accountId, client.baseUrl, zulipEditLimit(payload.realm_message_content_edit_limit_seconds));
   return {
     queueId: payload.queue_id,
     lastEventId: payload.last_event_id ?? -1,

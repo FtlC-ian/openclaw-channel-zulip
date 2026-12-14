@@ -47,6 +47,8 @@ import {
   normalizeZulipBaseUrl,
   registerZulipQueue,
   zulipEditLimit,
+  setZulipEditLimit,
+  getZulipEditLimit,
   getZulipEventsWithRetry,
   deleteZulipQueue,
   addZulipReaction,
@@ -2332,8 +2334,8 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
   if (continuityMode === "non-resumable" && checkpointStore) await checkpointStore.disable();
   const matchingCheckpoint = savedCheckpoint && savedCheckpoint.realmOrigin === checkpointIdentity.realmOrigin &&
     savedCheckpoint.botUserId === checkpointIdentity.botUserId && savedCheckpoint.registrationFingerprint === checkpointIdentity.registrationFingerprint;
-  if (matchingCheckpoint) client.realmMessageContentEditLimitSeconds = zulipEditLimit(savedCheckpoint!.realmMessageContentEditLimitSeconds);
-  const queue = matchingCheckpoint ? savedCheckpoint! : await registerZulipQueue(client, registration);
+  if (matchingCheckpoint) setZulipEditLimit(account.accountId, client.baseUrl, zulipEditLimit(savedCheckpoint!.realmMessageContentEditLimitSeconds));
+  const queue = matchingCheckpoint ? savedCheckpoint! : await registerZulipQueue(client, registration, account.accountId);
   opts.statusSink?.({ connected: true, lastConnectedAt: Date.now() });
   let queueId = queue.queueId;
   const connection = new ZulipConnection(account.accountId, client, opts.getConfig ?? (() => cfg), opts.abortSignal, cfg);
@@ -2349,7 +2351,8 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
       savedCheckpoint.registrationFingerprint === checkpointIdentity.registrationFingerprint) return true;
     while (!opts.abortSignal?.aborted) {
       try {
-        const value = { ...checkpointIdentity, queueId, lastEventId, ...(client.realmMessageContentEditLimitSeconds === undefined ? {} : { realmMessageContentEditLimitSeconds: client.realmMessageContentEditLimitSeconds }) };
+        const limit = getZulipEditLimit(account.accountId, client.baseUrl);
+        const value = { ...checkpointIdentity, queueId, lastEventId, ...(limit === undefined ? {} : { realmMessageContentEditLimitSeconds: limit }) };
         await checkpointStore!.save(value, savedCheckpoint?.queueId);
         savedCheckpoint = value;
         unsavedPrefixEvents = 0;
@@ -2373,7 +2376,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
   await saveCheckpoint();
   const replaceQueue = async () => {
     runtime.log?.("zulip: queue expired, gap unrecovered in Phase A; re-registering");
-    const replacement = await registerZulipQueue(client, registration);
+    const replacement = await registerZulipQueue(client, registration, account.accountId);
     opts.statusSink?.({ connected: true, lastConnectedAt: Date.now() });
     queueId = replacement.queueId;
     lastEventId = replacement.lastEventId;

@@ -1,14 +1,30 @@
 import { describe, it, expect, vi } from "vitest";
 import { validateProgressCardEvent, ZulipProgressCards } from "./progress-card.js";
-import { createZulipClient } from "./client.js";
+import { createZulipClient, registerZulipQueue, setZulipEditLimit } from "./client.js";
 import { durableBindings, bindingScope, type DurableRecord } from "./durable-bindings.js";
 const event = (revision: number | null, markdown = "Working") => ({ toolName: "progress_card", params: { markdown }, result: { details: { revision, steps: null } } });
 describe("progress card trust boundary", () => {
+  it("retains an unlimited realm limit when a fresh outbound client rebinds the route", async () => {
+    vi.useFakeTimers();
+    const methods: string[] = [];
+    const registered = createZulipClient({ baseUrl: "https://zulip.test/", email: "bot@test", apiKey: "test", fetchImpl: async () => new Response(JSON.stringify({ result: "success", queue_id: "q", realm_message_content_edit_limit_seconds: null })) });
+    const fresh = createZulipClient({ baseUrl: "https://zulip.test", email: "bot@test", apiKey: "test", fetchImpl: async (_url, init) => { methods.push(init?.method ?? ""); return new Response(JSON.stringify({ result: "success", id: 42 })); } });
+    const cards = new ZulipProgressCards();
+    try {
+      await registerZulipQueue(registered, { eventTypes: ["message"] }, "rebind");
+      const route = { accountId: "rebind", client: fresh, enabled: () => true, conversation: { kind: "stream" as const, stream: "18", topic: "rebind" } };
+      cards.bind("rebind", route);
+      cards.accept(event(1), "rebind"); await vi.advanceTimersByTimeAsync(700_300);
+      cards.bind("rebind", { ...route, client: createZulipClient({ baseUrl: "https://zulip.test/", email: "bot@test", apiKey: "test", fetchImpl: fresh.fetchImpl }) });
+      cards.accept(event(2, "Changed"), "rebind"); await vi.advanceTimersByTimeAsync(300);
+      expect(methods).toEqual(["POST", "PATCH"]);
+    } finally { cards.stop(); vi.useRealTimers(); }
+  });
   it.each([45, 60, 120])("keeps the existing card for a short %s-second edit window", async limit => {
     vi.useFakeTimers();
     const methods: string[] = [];
     const client = createZulipClient({ baseUrl: "https://zulip.test", email: "bot@test", apiKey: "test", fetchImpl: async (_url, init) => { methods.push(init?.method ?? ""); return new Response(JSON.stringify({ result: "success", id: 42 })); } });
-    client.realmMessageContentEditLimitSeconds = limit;
+    setZulipEditLimit("short", client.baseUrl, limit);
     const cards = new ZulipProgressCards();
     try {
       cards.bind("short", { accountId: "short", client, enabled: () => true, conversation: { kind: "stream", stream: "18", topic: "short" } });
@@ -21,7 +37,7 @@ describe("progress card trust boundary", () => {
     vi.useFakeTimers();
     const methods: string[] = [];
     const client = createZulipClient({ baseUrl: "https://zulip.test", email: "bot@test", apiKey: "test", fetchImpl: async (_url, init) => { methods.push(init?.method ?? ""); return new Response(JSON.stringify({ result: "success", id: 42 })); } });
-    client.realmMessageContentEditLimitSeconds = 180;
+    setZulipEditLimit("unchanged", client.baseUrl, 180);
     const cards = new ZulipProgressCards();
     try {
       cards.bind("unchanged", { accountId: "unchanged", client, enabled: () => true, conversation: { kind: "stream", stream: "18", topic: "unchanged" } });
@@ -39,7 +55,7 @@ describe("progress card trust boundary", () => {
       calls.push({ method: init?.method, url: String(url), content: new URLSearchParams(String(init?.body)).get("content") });
       return new Response(JSON.stringify({ result: "success", id: calls.length === 1 ? 42 : 99 }));
     } });
-    Object.assign(client, { realmMessageContentEditLimitSeconds: 180 });
+    setZulipEditLimit("handoff", client.baseUrl, 180);
     const cards = new ZulipProgressCards();
     try {
       cards.bind("handoff", { accountId: "handoff", client, enabled: () => true, conversation: { kind: "stream", stream: "18", topic: "handoff" } });
@@ -59,7 +75,7 @@ describe("progress card trust boundary", () => {
     vi.useFakeTimers();
     const methods: string[] = [];
     const client = createZulipClient({ baseUrl: "https://zulip.test", email: "bot@test", apiKey: "test", fetchImpl: async (_url, init) => { methods.push(init?.method ?? ""); return new Response(JSON.stringify({ result: "success", id: methods.length === 1 ? 42 : 99 })); } });
-    client.realmMessageContentEditLimitSeconds = limit;
+    setZulipEditLimit("policy", client.baseUrl, limit);
     const cards = new ZulipProgressCards();
     try {
       cards.bind("policy", { accountId: "policy", client, enabled: () => true, conversation: { kind: "stream", stream: "18", topic: "policy" } });
@@ -72,7 +88,7 @@ describe("progress card trust boundary", () => {
     vi.useFakeTimers();
     const calls: { url: string; method?: string }[] = [];
     const client = createZulipClient({ baseUrl: "https://zulip.test", email: "bot@test", apiKey: "test", fetchImpl: async (url, init) => { calls.push({ url: String(url), method: init?.method }); return new Response(JSON.stringify({ result: "success", id: 99 })); } });
-    Object.assign(client, { realmMessageContentEditLimitSeconds: 180 });
+    setZulipEditLimit("default", client.baseUrl, 180);
     const record: DurableRecord = { kind: "card", accountId: "default", scope: bindingScope(client), generation: "old", messageId: "42", sessionKey: "recovered", revision: 1, expiresAt: Date.now() + 600_000, messageCreatedAt: Date.now() - 121_000 };
     const spies = [vi.spyOn(durableBindings, "get").mockResolvedValue(record), vi.spyOn(durableBindings, "claim").mockImplementation(async (_key, value) => ({ ...value, generation: "new" })), vi.spyOn(durableBindings, "current").mockResolvedValue(true), vi.spyOn(durableBindings, "save").mockResolvedValue(true)];
     const cards = new ZulipProgressCards();
@@ -93,7 +109,7 @@ describe("progress card trust boundary", () => {
       if (calls.length === 3) return new Response(JSON.stringify({ result: "error" }), { status: 403 });
       return new Response(JSON.stringify({ result: "success", id: calls.length === 1 ? 42 : 99 }));
     } });
-    client.realmMessageContentEditLimitSeconds = 180;
+    setZulipEditLimit("failed-marker", client.baseUrl, 180);
     const cards = new ZulipProgressCards();
     try {
       cards.bind("failed-marker", { accountId: "failed-marker", client, logDebug, enabled: () => true, conversation: { kind: "stream", stream: "18", topic: "one" } });
@@ -114,7 +130,7 @@ describe("progress card trust boundary", () => {
       if (calls.length === 2) { entered(); await new Promise<void>(resolve => { release = resolve; }); }
       return new Response(JSON.stringify({ result: "success", id: calls.length === 1 ? 42 : 99 }));
     } });
-    Object.assign(client, { realmMessageContentEditLimitSeconds: 180 });
+    setZulipEditLimit("race", client.baseUrl, 180);
     const cards = new ZulipProgressCards();
     try {
       cards.bind("race", { accountId: "race", client, enabled: () => true, conversation: { kind: "stream", stream: "18", topic: "race" } });

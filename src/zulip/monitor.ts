@@ -1121,13 +1121,14 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
     const liveEngagementTurn = engagementKey !== undefined && !options.replay &&
       !options.preserveOnly && !options.questionVote && !message.reactionTriggerKey &&
       engagement.claimLiveMessage(messageId);
-    if (liveEngagementTurn && !earlyAction &&
-        typeof message.timestamp === "number" && Number.isFinite(message.timestamp)) {
+    const engagementSentAt = typeof message.timestamp === "number" && Number.isFinite(message.timestamp)
+      ? message.timestamp * 1000 : undefined;
+    if (liveEngagementTurn && !earlyAction) {
       if (endsEngagement) {
-        engagement.end(engagementKey!, Date.now(), message.timestamp * 1000);
-      } else if (wasMentioned || oncharTriggered || engagedFollowUp()) {
+        engagement.end(engagementKey!, Date.now(), engagementSentAt);
+      } else if (engagementSentAt !== undefined && (wasMentioned || oncharTriggered || engagedFollowUp())) {
         engagement.refresh(engagementKey!, (engagementConfig?.idleTtlMinutes ?? 30) * 60_000,
-          Date.now(), message.timestamp * 1000);
+          Date.now(), engagementSentAt);
       }
     }
 

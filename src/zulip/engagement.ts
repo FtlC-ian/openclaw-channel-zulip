@@ -12,18 +12,18 @@ export class ZulipTopicEngagement {
     return true;
   }
 
-  private rememberClosure(key: string, now: number): void {
-    const closedAt = Math.max(this.closedAt.get(key) ?? 0, now);
+  private rememberClosure(key: string, sentAt: number): void {
+    const closedAt = Math.max(this.closedAt.get(key) ?? 0, sentAt);
     this.closedAt.delete(key);
     if (this.closedAt.size >= 1000) this.closedAt.delete(this.closedAt.keys().next().value!);
     this.closedAt.set(key, closedAt);
   }
 
   private prune(now: number): void {
-    for (const [key, { deadline }] of this.deadlines) {
+    for (const [key, { deadline, openedAt }] of this.deadlines) {
       if (deadline <= now) {
         this.deadlines.delete(key);
-        this.rememberClosure(key, deadline);
+        this.rememberClosure(key, openedAt);
       }
     }
   }
@@ -33,24 +33,23 @@ export class ZulipTopicEngagement {
     return this.deadlines.has(key);
   }
 
-  refresh(key: string, ttlMs: number, now = Date.now(), sentAt = now): void {
+  refresh(key: string, ttlMs: number, now: number, sentAt: number): void {
     this.prune(now);
     const closedAt = this.closedAt.get(key);
-    // Zulip timestamps have second precision; message IDs disambiguate same-second redelivery.
-    if (closedAt !== undefined && sentAt < Math.floor(closedAt / 1000) * 1000) return;
-    const openedAt = this.deadlines.get(key)?.openedAt ?? now;
+    if (closedAt !== undefined && sentAt < closedAt) return;
     this.deadlines.delete(key);
     if (this.deadlines.size >= 1000) {
       this.deadlines.delete(this.deadlines.keys().next().value!);
     }
-    this.deadlines.set(key, { deadline: now + ttlMs, openedAt });
+    this.deadlines.set(key, { deadline: now + ttlMs, openedAt: sentAt });
   }
 
-  end(key: string, now = Date.now(), sentAt = now): void {
+  end(key: string, now: number, sentAt?: number): void {
     this.prune(now);
     const window = this.deadlines.get(key);
-    if (window && sentAt < Math.floor(window.openedAt / 1000) * 1000) return;
+    if (window && sentAt !== undefined && sentAt < window.openedAt) return;
     this.deadlines.delete(key);
-    this.rememberClosure(key, now);
+    const closedAt = sentAt ?? window?.openedAt;
+    if (closedAt !== undefined) this.rememberClosure(key, closedAt);
   }
 }

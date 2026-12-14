@@ -4167,6 +4167,47 @@ describe("reaction continuation ingress", () => {
       ]);
     });
 
+    it.each([-5, 5])("uses Zulip message time for stop guards with host skew %s seconds", async skew => {
+      configure();
+      const zulipTime = Math.floor(Date.now() / 1000) - skew;
+      await sequence([
+        { content: "hello", patch: { flags: ["mentioned"], timestamp: zulipTime }, dispatches: 1 },
+        { content: "/unlisten", patch: { timestamp: zulipTime }, elapsed: 1000, dispatches: 1 },
+        { content: "closed", patch: { timestamp: zulipTime }, dispatches: 1 },
+        { content: "old address", patch: { flags: ["mentioned"], timestamp: zulipTime - 1 }, dispatches: 2 },
+        { content: "still closed", patch: { timestamp: zulipTime }, dispatches: 2 },
+        { content: "new address in the same Zulip second", patch: { flags: ["mentioned"], timestamp: zulipTime }, dispatches: 3 },
+        { content: "new window", patch: { timestamp: zulipTime }, dispatches: 4 },
+      ]);
+    });
+    it.each([-5, 5])("uses the last Zulip message time at idle expiry with host skew %s seconds", async skew => {
+      configure({ idleTtlMinutes: 1 });
+      const zulipTime = Math.floor(Date.now() / 1000) - skew;
+      await sequence([
+        { content: "hello", patch: { flags: ["mentioned"], timestamp: zulipTime }, dispatches: 1 },
+        { content: "expired", elapsed: 60_000, dispatches: 1 },
+        { content: "later Zulip address received late", patch: { flags: ["mentioned"], timestamp: zulipTime + 1 }, dispatches: 2 },
+        { content: "new window", patch: { timestamp: zulipTime + 1 }, dispatches: 3 },
+      ]);
+    });
+    it("accepts a same-Zulip-second stop when opening is processed in a later host second", async () => {
+      configure();
+      const zulipTime = Math.floor(Date.now() / 1000) - 1;
+      await sequence([
+        { content: "hello", patch: { flags: ["mentioned"], timestamp: zulipTime }, dispatches: 1 },
+        { content: "/unlisten", patch: { timestamp: zulipTime }, dispatches: 1 },
+        { content: "closed", dispatches: 1 },
+      ]);
+    });
+    it.each([undefined, null, Number.NaN, Number.POSITIVE_INFINITY])("a live authorized stop closes without a usable timestamp: %s", async timestamp => {
+      configure();
+      await sequence([
+        { content: "hello", patch: { flags: ["mentioned"] }, dispatches: 1 },
+        { content: "/unlisten", patch: { timestamp }, dispatches: 1 },
+        { content: "closed", dispatches: 1 },
+      ]);
+    });
+
     it("is disabled by default", async () => {
       configure();
       delete state.account.config.engagement;

@@ -470,8 +470,12 @@ command avoids accidentally stopping on conversational prose. Normal sender
 and command authorization still apply. Mentioning the bot again restarts it.
 There is no unsolicited expiry or stop notification.
 The stop closes the window at the gate before durable admission, even if
-admission defers or reports a duplicate. A stop timestamp older than the
-window's opening cannot close that newer window.
+admission defers or reports a duplicate. Stop and reopening guards compare Zulip
+message timestamps, not the host clock; a stop at or after the latest refreshing
+message's timestamp closes the window, including the same Zulip second. Idle
+expiry remembers that last message's timestamp, while its deadline uses local
+elapsed time. An authorized first-time live stop without a usable timestamp
+closes unconditionally; replayed stops still cannot change a window.
 
 Engagement only relaxes mention/prefix gates: group policy, allowlists, stream
 activation, and topic filters are checked for every message. Unauthorized

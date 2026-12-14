@@ -10,10 +10,14 @@ export type ZulipClient = {
   realmMessageContentEditLimitSeconds?: number | null;
 };
 
+const ZULIP_EDIT_WINDOW_MARGIN_SECONDS = 60;
+
 export function shouldHandoffZulipMessage(client: ZulipClient, createdAt: number | undefined): boolean {
   const limit = client.realmMessageContentEditLimitSeconds;
   if (limit === null || createdAt === undefined) return false;
-  return Date.now() - createdAt >= Math.max(0, (limit ?? 600) - 60) * 1000;
+  const seconds = limit ?? 600;
+  if (seconds <= 2 * ZULIP_EDIT_WINDOW_MARGIN_SECONDS) return false;
+  return Date.now() - createdAt >= (seconds - ZULIP_EDIT_WINDOW_MARGIN_SECONDS) * 1000;
 }
 
 export function zulipEditLimit(value: unknown): number | null | undefined {

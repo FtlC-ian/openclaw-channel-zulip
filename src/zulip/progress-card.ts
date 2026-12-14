@@ -106,8 +106,8 @@ export class ZulipProgressCards {
     update.floor = Math.max(update.floor ?? -1, card.durable?.revision ?? -1);
     if (card.durable && !await durableBindings.current(`card:${card.sessionKey}`, card.durable)) return;
     const hash = createHash("sha256").update(update.text).digest("hex");
+    if (hash === card.hash) { await this.checkpoint(card, update.floor ?? card.floor); return; }
     const oldMessageId = card.messageId && shouldHandoffZulipMessage(card.route.client, card.messageCreatedAt) ? card.messageId : undefined;
-    if (!oldMessageId && hash === card.hash) { await this.checkpoint(card, update.floor ?? card.floor); return; }
     if (card.messageId && !oldMessageId) {
       try { await editZulipMessage(card.route.client, { messageId: card.messageId, content: update.text }); card.hash = hash; card.retry = 0; await this.checkpoint(card, update.floor ?? card.floor); return; }
       catch (error) {

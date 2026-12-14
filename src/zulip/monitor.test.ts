@@ -5994,6 +5994,24 @@ describe("reaction continuation ingress", () => {
   });
 
   describe("queue continuity capabilities and identity", () => {
+    it("resumes a legacy checkpoint without a realm limit and uses the 600-second default", async () => {
+      vi.stubEnv("OPENCLAW_ALLOW_MULTI_GATEWAY", "");
+      enableDurableInboundJournal();
+      const { openZulipQueueCheckpoint } = await import("./queue-checkpoint.js");
+      const { fingerprintZulipQueueRegistration, shouldHandoffZulipMessage } = await import("./client.js");
+      await openZulipQueueCheckpoint(state.core.state, "default")!.save({ version: 1,
+        realmOrigin: new URL(state.account.baseUrl).origin, botUserId: "999",
+        registrationFingerprint: fingerprintZulipQueueRegistration({ eventTypes: ["message", "reaction"] }),
+        queueId: "legacy-limit", lastEventId: 100 });
+      (state.client as any).realmMessageContentEditLimitSeconds = 45;
+      await runMonitorOnce();
+      expect(registerZulipQueueMock).not.toHaveBeenCalled();
+      expect(getZulipEventsWithRetryMock.mock.calls[0][1].queueId).toBe("legacy-limit");
+      expect((state.client as any).realmMessageContentEditLimitSeconds).toBeUndefined();
+      const now = Date.now();
+      expect(shouldHandoffZulipMessage(state.client as any, now - 539_000)).toBe(false);
+      expect(shouldHandoffZulipMessage(state.client as any, now - 540_000)).toBe(true);
+    });
     it.each(["none", "current", "other"])("preserves the old fingerprint unless an account opts into polls: %s", async mode => {
       const optedIn = mode !== "none";
       vi.stubEnv("OPENCLAW_ALLOW_MULTI_GATEWAY", "");

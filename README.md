@@ -749,7 +749,8 @@ Cards show markdown and ordered ✅ / ▶ / ◻ steps; clearing leaves a short i
 On an update within 60 seconds of the realm's message edit limit, the plugin
 posts a fresh card and marks the old one “continued below ↓” when still editable.
 The minute of headroom allows for network and scheduling delays; for limits of
-60 seconds or less, the next update hands off immediately. Idle cards never rotate.
+120 seconds or less, proactive handoff is disabled and reactive replacement remains.
+Idle cards and unchanged updates never rotate.
 The limit comes from queue registration and refreshes when the queue is replaced; if unknown,
 the plugin assumes Zulip's 600-second default. An unlimited realm never rotates
 proactively. Older recovered cards without a recorded creation time retain the

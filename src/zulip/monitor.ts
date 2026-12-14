@@ -1270,9 +1270,12 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
     // Bind only keys constructed by the v2 account-scoped routing helpers.
     zulipProgressCards.bind(sessionKey, { accountId: account.accountId, client, conversation: questionConversation, enabled: () => resolveZulipAccount({ cfg: opts.getConfig?.() ?? cfg, accountId: account.accountId }).config.progressCard?.enabled === true, activeEmoji: () => resolveZulipAccount({ cfg: opts.getConfig?.() ?? cfg, accountId: account.accountId }).config.progressCard?.activeEmoji });
     const timestamp = message.timestamp ? message.timestamp * 1000 : undefined;
+    const hasOpenQuestion = zulipQuestionZformStore.hasOpenQuestion({
+      accountId: messageAccount.accountId, conversation: questionConversation,
+    });
     const historyConfig = resolveTopicHistoryConfig(inboundStreamPolicy?.topicHistory);
     let hasPriorSession = true;
-    if (!isDM && historyConfig.mode === "on-demand") {
+    if (!hasOpenQuestion && !isDM && historyConfig.mode === "on-demand") {
       try {
         hasPriorSession = Boolean(core.channel.session.readSessionUpdatedAt({
           storePath: core.agent.session.resolveStorePath(cfg.session?.store, { agentId: route.agentId }),
@@ -1282,7 +1285,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
         // Unknown session state must not turn every on-demand message into a fetch.
       }
     }
-    const topicHistory = !isDM && shouldFetchTopicHistory(historyConfig.mode, bodyText, hasPriorSession)
+    const topicHistory = !hasOpenQuestion && !isDM && shouldFetchTopicHistory(historyConfig.mode, bodyText, hasPriorSession)
       ? await fetchTopicHistory({ client, accountId: messageAccount.accountId, streamId, topic, messageId,
           botUserId: String(botUserId), botEmail, config: historyConfig,
           placeholderTexts: [thinkingPlaceholderText, thinkingPlaceholderConfig?.errorText ?? ""], log: message => runtime.log?.(message) })
@@ -1290,7 +1293,8 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
     const attachmentNote = skippedAttachments
       ? "[Some Zulip attachments were skipped because they could not be downloaded or exceeded inbound attachment limits.]"
       : undefined;
-    const bodyForAgent = [bodyText, attachmentNote, topicHistory].filter(Boolean).join("\n\n");
+    // Core can claim a pending answer from this body rather than rawBody.
+    const bodyForAgent = hasOpenQuestion ? bodyText : [bodyText, attachmentNote, topicHistory].filter(Boolean).join("\n\n");
     const textWithId = `${bodyText}\n[zulip message id: ${messageId}]${attachmentNote ? `\n\n${attachmentNote}` : ""}${topicHistory ? `\n\n${topicHistory}` : ""}`;
     const body = formatInboundEnvelope({
       channel: "Zulip",
@@ -1327,7 +1331,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
         messageThreadId: isDM ? undefined : topic,
       },
       message: { body, rawBody: bodyText, commandBody: bodyText,
-        ...(topicHistory || attachmentNote ? { bodyForAgent } : {}) },
+        ...(hasOpenQuestion || topicHistory || attachmentNote ? { bodyForAgent } : {}) },
       access: {
         commands: { authorized: commandAuthorized },
         ...(kind !== "dm" ? {

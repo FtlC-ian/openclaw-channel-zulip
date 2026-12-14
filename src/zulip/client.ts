@@ -1,4 +1,6 @@
 import { validateZulipResourceId } from "./resource-id.js";
+import { parseZulipGroupRecipient } from "./direct-message.js";
+import { parseZulipTarget } from "./destination.js";
 import { createHash } from "node:crypto";
 
 export type ZulipClient = {
@@ -124,7 +126,7 @@ export type ZulipMessage = {
   timestamp?: number | null;
   type?: "stream" | "private" | string | null;
   stream_id?: string | null;
-  display_recipient?: string | Array<{ id: number; email: string; full_name: string }> | null;
+  display_recipient?: string | Array<{ id?: number; email: string; full_name: string }> | null;
   subject?: string | null;
   recipient_id?: string | null;
 };
@@ -467,6 +469,24 @@ export async function fetchZulipUser(client: ZulipClient, userId: string, option
   };
 }
 
+export async function resolveZulipPrivateRecipient(client: ZulipClient, recipient: string): Promise<string> {
+  const group = parseZulipGroupRecipient(recipient);
+  if (!group) return recipient;
+  const self = await fetchZulipMe(client);
+  validateZulipResourceId(self.id, "bot userId");
+  const participants = group.filter(id => String(id) !== self.id);
+  if (participants.length === 0) throw new Error("Zulip group DM has no recipients other than this bot");
+  if (participants.length === 1) {
+    const user = await fetchZulipUser(client, String(participants[0]));
+    const target = parseZulipTarget(`user:${user.email?.trim() ?? ""}`);
+    if (target.kind !== "user" || target.email.startsWith("group:")) {
+      throw new Error("Zulip group DM collapse requires a valid user email");
+    }
+    return target.email;
+  }
+  return `group:${participants.join(",")}`;
+}
+
 export async function fetchZulipUsers(client: ZulipClient): Promise<ZulipUser[]> {
   const payload = await client.request<ZulipApiResponse & {
     members?: Array<{ user_id: number; email?: string; full_name?: string; is_active?: boolean }>;
@@ -717,7 +737,13 @@ export async function sendZulipPrivateMessage(
     maxRetries?: number;
   },
 ): Promise<{ id?: number }> {
-  const recipients = Array.isArray(params.to) ? params.to : [params.to];
+  let recipients: string[] | number[];
+  if (Array.isArray(params.to)) {
+    recipients = params.to;
+  } else {
+    const recipient = await resolveZulipPrivateRecipient(client, params.to);
+    recipients = parseZulipGroupRecipient(recipient) ?? [recipient];
+  }
   const body = new URLSearchParams({
     type: "private",
     to: JSON.stringify(recipients),

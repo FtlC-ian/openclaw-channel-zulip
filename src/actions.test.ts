@@ -136,6 +136,17 @@ async function expectRejectedWithoutFetch(
 }
 
 describe("gated-off action tier defaults", () => {
+  it("sends a group DM action to all canonical recipient IDs", async () => {
+    setZulipRuntime({ channel: { text: { resolveMarkdownTableMode: () => "bullets", convertMarkdownTables } } } as any);
+    const fetchImpl = vi.fn<typeof fetch>(async url => jsonResponse(String(url).endsWith("/users/me")
+      ? { result: "success", user_id: 999, email: "bot@example.test" } : { result: "success", id: 77 }));
+    await runAction("send", { to: "dm:group:9,8,9,999", message: "Group answer" }, { fetchImpl });
+    const sends = fetchImpl.mock.calls.filter(([url]) => String(url).endsWith("/messages"));
+    expect(sends).toHaveLength(1);
+    const body = new URLSearchParams(String(sends[0][1]?.body));
+    expect(body.get("type")).toBe("private");
+    expect(JSON.parse(body.get("to")!)).toEqual([8, 9]);
+  });
   const messagesOffCfg: OpenClawConfig = {
     channels: {
       zulip: {

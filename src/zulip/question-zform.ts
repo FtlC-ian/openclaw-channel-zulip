@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { resolveZulipDirectConversation } from "./direct-message.js";
 import { randomBytes } from "node:crypto";
 import { bindingHash, bindingScope, durableBindings, type DurableRecord } from "./durable-bindings.js";
 import { questionGatewayRuntime } from "openclaw/plugin-sdk/question-gateway-runtime";
@@ -798,8 +799,11 @@ export class ZulipQuestionZformStore {
         const conversation: ZulipQuestionConversation | undefined = message.type === "stream"
           ? { kind: "stream", stream: String(message.stream_id), topic: message.subject ?? "" }
           : message.type === "private" && Array.isArray(message.display_recipient) &&
-              message.display_recipient.length === 2 && message.display_recipient.some(recipient => String(recipient.id) === user.id)
-            ? { kind: "dm", recipient: user.email || user.id } : undefined;
+              message.display_recipient.length >= 2 && message.display_recipient.some(recipient => String(recipient.id) === user.id)
+            ? { kind: "dm", recipient: resolveZulipDirectConversation(
+                { ...message, sender_email: user.email, sender_id: user.id },
+                { id: params.botUserId },
+              ).recipient } : undefined;
         if (!conversation || !conversationsMatch(binding.conversation, conversation)) return;
         if (binding.terminal || binding.resolving || binding.expiresAt <= Date.now()) return;
         if (isAdded) {

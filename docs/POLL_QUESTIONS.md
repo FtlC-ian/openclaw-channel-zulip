@@ -1,20 +1,22 @@
 # Phase 1 native poll questions
 
-## Add-option answers and displayed-text replies (#149 / #162)
+## Add-option answers and displayed-text replies (#149 / #162 / #164)
 
 Structural constraints: poll bindings remain memory-only; new options cannot mutate
 canonical `optionValues` or zform behavior. Source/user lookups keep their existing
-deadline and error classification. Only a vote enters the monitor's existing
-authorization path; recording an option never settles or dispatches a user turn.
-The ordered submessage loop awaits recording before processing the next vote.
+deadline and error classification. Eligible additions and votes enter the monitor's
+existing authorization path before settlement; neither dispatches an ordinary user
+turn. The ordered submessage loop awaits interception before the next event.
 No queue acknowledgement, ingress, broker, dependency or core API changes.
 
 - Added options are eligible only when the presentation includes a structured
   question button for the same question ID with `intent: "custom-input"` (core's
   Other button). Reply guidance is not an eligibility signal. An authenticated
   expected sender's `new_option` records `<sender_id>,<idx>` on that live,
-  account/realm/conversation/source-checked poll. Only that same sender's
-  `vote:1` on the recorded key can submit it. Options authored by somebody else
+  account/realm/conversation/source-checked poll and immediately submits that text
+  as their answer, with no vote needed. That same sender's `vote:1` on the recorded
+  key remains a fallback when the addition did not settle. A later vote after
+  settlement is a no-op. Options authored by somebody else
   remain ignored even when the expected sender votes: accepting third-party text
   would lose the requested provenance of a personally authored Other answer.
 - Each binding retains at most 64 added options, each at most 4,096 UTF-16 code
@@ -26,11 +28,11 @@ No queue acknowledgement, ingress, broker, dependency or core API changes.
   Canned and user-authored punctuation is preserved: Zulip 13.4's
   [`render_question`](https://github.com/zulip/zulip/blob/13.4/web/src/poll_widget.ts#L108-L121)
   inserts it with `.text(question)`, so Markdown, HTML and mentions are literal.
-- A new option alone and unvotes never answer. Added votes use the same resolving,
+- Unvotes never answer. Additions and added votes use the same resolving,
   terminal, deadline and late-authorizer handling as canned votes. A permanent
   Gateway invalid-answer or `question.resolve` schema rejection consumes the
-  added vote, releases the resolving lock and logs a warning without editing the
-  heading. Transient failures still defer the queue prefix and retry. Internal
+  added-answer event, releases the resolving lock and logs a warning without
+  editing the heading. Transient failures still defer the queue prefix and retry. Internal
   added-option controls require monitor vote provenance and cannot be typed to
   bypass it. Gateway settlement remains the cross-surface first-answer arbiter.
 - Whole-text matches are checked case-insensitively across canonical labels and
@@ -49,6 +51,43 @@ No queue acknowledgement, ingress, broker, dependency or core API changes.
   option blocks retain the label-only fallback. Zform has the identical
   digit-leading-label bug and shares only the trivial whole-text-first fix;
   its existing numbered/list rejection and cross-question behavior remain.
+
+### #164 verification and test-value ledger
+
+The production change is limited to `readVote`: retained, authenticated additions
+now return the same internal added-answer control as the vote fallback. A
+`new_option` payload cannot select a canned answer via a forged `key`. Monitor
+policy checks and interception's resolving/terminal guards remain the owners of
+authorization and first-wins settlement. No API, dependency or test-only production
+seam was added; production callers and `questionVote` provenance were searched.
+
+`test-value-audit` was searched and explicitly requested but is unavailable to
+this agent. Manual contract gate (not independent review):
+
+| Contract / credible regression | Primary owner and overlap disposition |
+| --- | --- |
+| Authorized add answers without a vote; forged fields cannot change its text or identity | Store public readVote → intercept tests assert actual Gateway arguments and heading; existing immediate-answer fixture replaces the obsolete two-step expectation. |
+| Current inbound permissions apply to the add, not only to a later vote | Existing real outbound-to-monitor stream/DM/pairing/group/command matrix now delivers only the add for poll-added cases; no duplicate policy matrix. |
+| First answer wins, including add/vote duplication | Store in-flight add versus canned/typed races in both orders, plus back-to-back add/vote and post-terminal vote; one Gateway write asserted. These prove local coordination, not live core concurrency. |
+| Wrong sender, missing Other, expired/terminal poll and wrong scope cannot answer | Existing store negative cases retained/adapted with subsequent valid answers where applicable; missing-Other and terminal-add cases are explicit. |
+| Permanent add rejection cannot stall acknowledgements; transient add failure must replay | Existing real-storage checkpoint fixture removes the fallback vote for permanent cases: rejected BBQ then canned Two, cursor `[0,9]`; transient cursor changes to `[0,1,9]`, retrying the unresolved add. No ingress or ordinary dispatch permitted. |
+| Retention bounds, original text, terminal cleanup, headings and vote fallback remain intact | Existing store fixtures read additions without interception to retain text, then exercise the original vote path; no replacement retention harness or production seam. Long added text now verifies immediate settlement and the same bounded literal heading. |
+
+Fail-before used unchanged production at
+`a9391ffc46530740c95ca482bf0b4dbb835e2ef9`: **2 files failed; 15 failed / 411
+passed (426 tests)**, exit 1. Examples: immediate add returned undefined;
+allowed add-only stream/DM produced no Gateway resolution; permanent-add fixtures
+retried with cursor `[0,3,9]` instead of consuming through `[0,9]`; the transient
+prefix advanced past the unresolved add.
+Log: `/Volumes/WorkingSpace/openclaw/tmp/zulip164-red.log`.
+
+Final verification: **42 Vitest files / 1,334 tests**, **15/15 Node script tests**,
+TypeScript/build, manifest consistency, **36 SDK specifiers**, and
+`git diff --check` passed. Logs: `zulip164-{full,build}.log` in that same task
+TMPDIR. Dependencies were a `cp -cR` copy of the assigned existing node_modules;
+no installs, push, external comments or reviewer request. SDK/transport doubles
+prove plugin requests and error handling, not live Zulip rendering or real Gateway
+session resumption. Independent review and live smoke remain parent-owned.
 
 ### PR #163 final cycle: typed replies are not discarded
 

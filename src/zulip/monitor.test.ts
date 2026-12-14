@@ -1359,6 +1359,11 @@ describe("reaction continuation ingress", () => {
     expect(state.core.channel.inbound.dispatch).toHaveBeenCalledOnce();
     expect(state.core.channel.inbound.buildContext.mock.results[0].value.BodyForAgent).not.toContain("Untrusted quoted");
     expect(fetchZulipMessagesMock).toHaveBeenCalledTimes(["off", "dm", "prior"].includes(condition) ? 0 : 1);
+    if (condition === "off") {
+      const context = state.core.channel.inbound.buildContext.mock.results[0].value;
+      expect(context).toMatchObject({ BodyForAgent: inbound.content, RawBody: inbound.content, CommandBody: inbound.content });
+      expect(state.core.channel.inbound.dispatch).toHaveBeenCalledWith(expect.objectContaining({ ctxPayload: context }));
+    }
   });
 
   it("emits bounded channel-turn lifecycle and result diagnostics", async () => {

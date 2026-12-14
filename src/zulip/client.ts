@@ -181,8 +181,10 @@ async function withZulipRequestDeadline<T>(
   work: (init: RequestInit) => Promise<T>,
 ): Promise<T> {
   init?.signal?.throwIfAborted();
-  // Event polling owns its longer timeout, including its retry budget.
-  if (/^\/?events(?:\?|$)/.test(path)) return work(init ?? {});
+  const method = (init?.method ?? "GET").toUpperCase();
+  // Polling owns its longer timeout; multipart transfers may legitimately exceed 30 seconds.
+  if ((method === "GET" && /^\/?events(?:\?|$)/.test(path)) ||
+    (method === "POST" && /^\/?user_uploads(?:\?|$)/.test(path))) return work(init ?? {});
   const controller = new AbortController();
   const signal = init?.signal ? AbortSignal.any([init.signal, controller.signal]) : controller.signal;
   const timer = setTimeout(() => controller.abort(new DOMException("Zulip request timed out after 30000ms", "TimeoutError")), 30000);
@@ -295,6 +297,7 @@ export async function zulipRequestWithRetry<T>(
   const retryStatuses = new Set(options?.retryStatuses ?? [429, 502, 503, 504]);
   const rateLimitDelayMs = options?.rateLimitDelayMs ?? baseDelayMs;
   const method = init?.method ?? "GET";
+  const canRetryAmbiguousFailure = ["GET", "HEAD", "DELETE", "OPTIONS", "PUT"].includes(method.toUpperCase());
 
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
     init?.signal?.throwIfAborted();
@@ -302,16 +305,20 @@ export async function zulipRequestWithRetry<T>(
     const headers = prepareZulipRequestHeaders(init, client.authHeader);
 
     let response: { res: Response; payload?: T; detail?: string; code?: string };
+    let responseReceived = false;
+    let requestSignal: AbortSignal | null | undefined;
     try {
       response = await withZulipRequestDeadline(path, init, async requestInit => {
+        requestSignal = requestInit.signal;
         const res = await client.fetchImpl(url, { ...requestInit, headers });
+        responseReceived = true;
         return res.ok ? { res, payload: (await res.json()) as T }
           : { res, ...await readZulipErrorDetails(res) };
       });
     } catch (err) {
       if (init?.signal?.aborted) throw err;
       const errorText = err instanceof Error ? err.message : String(err);
-      if (attempt >= maxRetries) {
+      if (responseReceived || (!canRetryAmbiguousFailure && (requestSignal?.aborted || !isConnectPhaseError(err))) || attempt >= maxRetries) {
         client.log?.failure?.({ path, method, attempt, maxRetries, error: errorText });
         throw err;
       }
@@ -371,6 +378,15 @@ export async function zulipRequestWithRetry<T>(
   }
 
   throw new Error("Zulip API request failed after retries");
+}
+
+function isConnectPhaseError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  // Undici fetch wraps connector errors in TypeError.cause; generic fetch failures are ambiguous.
+  const transportError = error instanceof TypeError && error.cause instanceof Error ? error.cause : error;
+  const { code, syscall } = transportError as Error & { code?: string; syscall?: string };
+  return ["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "UND_ERR_CONNECT_TIMEOUT"].includes(code ?? "") ||
+    (code === "ETIMEDOUT" && syscall === "connect");
 }
 
 export async function fetchZulipMe(client: ZulipClient): Promise<ZulipUser> {

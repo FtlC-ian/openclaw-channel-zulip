@@ -19,6 +19,8 @@ import {
   searchZulipMessages,
   sendZulipStreamMessage,
   updateZulipMessageFlags,
+  uploadZulipFile,
+  deleteZulipQueue,
   zulipRequestWithRetry,
   type ZulipRequestLogger,
 } from "./client.js";
@@ -58,7 +60,7 @@ describe("ordinary request deadlines", () => {
         expect(error).toBeUndefined();
         await vi.advanceTimersByTimeAsync(path === "direct" ? 1 : 30002);
         expect(error).toMatchObject({ name: "TimeoutError" });
-        expect(fetchImpl).toHaveBeenCalledTimes(path === "direct" ? 1 : 2);
+        expect(fetchImpl).toHaveBeenCalledTimes(path === "direct" || stage === "body" ? 1 : 2);
         expect(caller.signal.aborted).toBe(false);
       } finally { caller.abort(); await request; }
     } finally { vi.useRealTimers(); }
@@ -108,6 +110,105 @@ describe("ordinary request deadlines", () => {
       expect(error).toMatchObject({ name: "AbortError" });
       expect(fetchImpl).toHaveBeenCalledOnce();
     } finally { caller.abort(); await pending; vi.useRealTimers(); }
+  });
+
+  it.each(["POST", "PATCH"])("does not retry a %s with a malformed successful response", async method => {
+    for (const path of ["direct", "retry"]) {
+      const fetchImpl = vi.fn<typeof fetch>(async () => new Response("not JSON", { status: 200 }));
+      const client = clientFor(fetchImpl);
+      const pending = path === "direct" ? client.request("/messages", { method })
+        : zulipRequestWithRetry(client, "/messages", { method }, { maxRetries: 1, baseDelayMs: 0 });
+      await expect(pending).rejects.toBeInstanceOf(SyntaxError);
+      expect(fetchImpl).toHaveBeenCalledOnce();
+    }
+  });
+
+  it.each([
+    ["POST", "headers"], ["POST", "body"], ["PATCH", "headers"], ["PATCH", "body"],
+  ])("does not retry a dispatched %s after its %s deadline", async (method, stage) => {
+    vi.useFakeTimers();
+    const caller = new AbortController();
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementationOnce(async (_, init) => {
+      const stalled = () => untilAborted(init!.signal!);
+      return stage === "headers" ? stalled() : { ok: true, json: stalled } as unknown as Response;
+    }).mockImplementation(async () => jsonResponse({ result: "success" }));
+    let error: unknown;
+    const pending = zulipRequestWithRetry(clientFor(fetchImpl), "/messages", { method, signal: caller.signal }, { baseDelayMs: 0 })
+      .catch(value => { error = value; });
+    try {
+      await vi.advanceTimersByTimeAsync(30001);
+      expect(error).toMatchObject({ name: "TimeoutError" });
+      expect(fetchImpl).toHaveBeenCalledOnce();
+    } finally { caller.abort(); await pending; vi.useRealTimers(); }
+  });
+
+  it.each([
+    ["POST", undefined], ["POST", "ECONNRESET"], ["POST", "UND_ERR_HEADERS_TIMEOUT"],
+    ["POST", "ETIMEDOUT"], ["PATCH", "ECONNRESET"],
+  ])("does not retry ambiguous %s transport failure %s", async (method, code) => {
+    const error = new TypeError("fetch failed", code ? { cause: Object.assign(new Error("transport failure"), { code }) } : undefined);
+    const fetchImpl = vi.fn<typeof fetch>().mockRejectedValue(error);
+    await expect(zulipRequestWithRetry(clientFor(fetchImpl), "/messages", { method }, { maxRetries: 1, baseDelayMs: 0 }))
+      .rejects.toBe(error);
+    expect(fetchImpl).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["POST", "ECONNREFUSED"], ["POST", "ENOTFOUND"], ["POST", "EAI_AGAIN"],
+    ["POST", "UND_ERR_CONNECT_TIMEOUT"], ["POST", "ETIMEDOUT"], ["PATCH", "ECONNREFUSED"],
+  ])("retries %s when undici reports connect-phase %s", async (method, code) => {
+    const error = new TypeError("fetch failed", { cause: Object.assign(new Error("connect failed"), { code, syscall: "connect" }) });
+    const fetchImpl = vi.fn<typeof fetch>().mockRejectedValueOnce(error).mockImplementation(async () => jsonResponse({ result: "success" }));
+    await expect(zulipRequestWithRetry(clientFor(fetchImpl), "/messages", { method }, { baseDelayMs: 0 }))
+      .resolves.toEqual({ result: "success" });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not impose the ordinary deadline on a multipart file upload", async () => {
+    vi.useFakeTimers();
+    let finish!: (response: Response) => void;
+    let signal: AbortSignal | null | undefined;
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementationOnce(async (_, init) => {
+      signal = init?.signal;
+      return new Promise<Response>((resolve, reject) => {
+        finish = resolve;
+        signal?.addEventListener("abort", () => reject(signal!.reason), { once: true });
+      });
+    }).mockImplementation(async () => jsonResponse({ result: "success", uri: "/user_uploads/slow.bin" }));
+    const { fileURLToPath } = await import("node:url");
+    const pending = uploadZulipFile(clientFor(fetchImpl), fileURLToPath(new URL("../../package.json", import.meta.url)));
+    const settled = pending.catch(() => undefined);
+    try {
+      await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledOnce());
+      expect(fetchImpl.mock.calls[0][1]?.body).toBeInstanceOf(FormData);
+      await vi.advanceTimersByTimeAsync(60000);
+      expect(signal?.aborted ?? false).toBe(false);
+      expect(fetchImpl).toHaveBeenCalledOnce();
+      finish(jsonResponse({ result: "success", uri: "/user_uploads/slow.bin" }));
+      await expect(pending).resolves.toEqual({ url: "https://zulip.example/user_uploads/slow.bin" });
+    } finally {
+      finish?.(jsonResponse({ result: "success", uri: "/user_uploads/slow.bin" }));
+      await vi.advanceTimersByTimeAsync(2000);
+      await settled;
+      vi.useRealTimers();
+    }
+  });
+
+  it("bounds DELETE event queue cleanup without shortening GET polling", async () => {
+    vi.useFakeTimers();
+    let finish!: (response: Response) => void;
+    const fetchImpl = vi.fn<typeof fetch>(async (_, init) => new Promise<Response>((resolve, reject) => {
+      finish = resolve;
+      init?.signal?.addEventListener("abort", () => reject(init.signal!.reason), { once: true });
+    }));
+    let complete = false;
+    const pending = deleteZulipQueue(clientFor(fetchImpl), "q").then(() => { complete = true; });
+    try {
+      await vi.advanceTimersByTimeAsync(30000);
+      expect(complete).toBe(true);
+      expect(fetchImpl).toHaveBeenCalledOnce();
+      expect(fetchImpl.mock.calls[0][1]?.method).toBe("DELETE");
+    } finally { finish(jsonResponse({ result: "success" })); await pending; vi.useRealTimers(); }
   });
 });
 

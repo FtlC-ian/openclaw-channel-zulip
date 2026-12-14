@@ -1,5 +1,53 @@
 # Phase 1 native poll questions
 
+### Small-bug verification receipt (#161 / #157 / #165 / #159)
+
+Base `d7b2711482338cedf8c6ebe4af85263ac276daac`, new regressions with unchanged
+production and the original pump helper: **12 failed, 3 passed, 437 skipped**
+(exit 1). #161's fresh/resumed/replacement cases reported false before polling;
+#157 rejected after its final timer made the predicate true; #165's six unsafe
+cases passed through despite the actual SDK parser selecting a declared option;
+#159 sent all twenty queued retry headings instead of only the latest pending
+heading. The three ordinary-text parser cases already passed. Fixed focused
+run: **15 passed, 437 skipped**. Logs in task TMPDIR:
+`zulip-bugs-a-base-red.log`, `zulip-bugs-a-regressions-green.log`.
+
+Full verification: **42 Vitest files / 1,360 tests**, **15 Node script tests**,
+TypeScript/build, manifest consistency, **36 public SDK specifiers**, and
+`git diff --check` passed. Logs: `zulip-bugs-a-full.log` and
+`zulip-bugs-a-build.log`. All commands used
+`TMPDIR=/Volumes/WorkingSpace/openclaw/tmp`; dependencies were a `cp -cR` copy
+from the assigned #168 worktree. No installs, pushes, comments or reviewer
+requests. `test-value-audit` was not available in skill search; the manual
+ownership ledgers here record contracts, overlap, production callers and gaps.
+
+#161 is owned by monitor queue registration/resume/replacement and successful
+poll response status patches; existing error/backoff/disconnect code is
+unchanged. #157 is test-only: its fake-clock boundary case checks the actual
+shared pump helper with a final timer advance, not a copied implementation.
+No approval/reaction replay code changed. Independent review and live smoke
+remain parent-owned.
+
+## Bounded heading edits (#159)
+
+Poll edits retain one bounded HTTP operation in flight and one latest pending
+heading. Repeated failed settlements replace that pending heading rather than
+extending a promise chain; a terminal update replaces any pending retry guidance.
+Existing terminal/resolving guards in finalization, expiry and failed settlement
+prevent later nonterminal updates. The drain clears its running marker in the
+same continuation that observes an empty pending slot. Settlement still does
+not await edits, and the existing 10-second edit deadline/logging is unchanged.
+
+Regression ownership: public vote → failed/accepted settlement → actual HTTP
+edit requests. Twenty failed submissions against a blocked edit produce only
+one subsequent retry or terminal edit, with concurrency capped at one. The
+retry case then proves a new terminal edit can drain after the queue becomes
+idle; the terminal case proves late finalization cannot enqueue retry/Cancelled
+after Answered. Existing completion/deadline ordering fixtures independently
+retain timeout and final visible heading coverage. No helper-only test seam or
+new lifecycle/public API is introduced; production update callers are the
+existing timer, settlement and finalizer paths.
+
 ## Typed-choice pass-through guard (#165)
 
 Structural boundary: the monitor supplies stripped plain text to core, which owns

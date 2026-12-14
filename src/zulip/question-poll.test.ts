@@ -586,6 +586,46 @@ describe("native poll question bindings", () => {
     expect(heading).toBe("Answered: Production by Alice");
   });
 
+  it.each(["retry", "terminal"])("coalesces repeated failed settlements behind a slow edit to the latest %s heading", async mode => {
+    vi.useFakeTimers();
+    register();
+    const original = fetchImpl.getMockImplementation()!;
+    let finish!: () => void;
+    const sent: string[] = [];
+    let inFlight = 0;
+    let maximumInFlight = 0;
+    fetchImpl.mockImplementation(async (url, init) => {
+      if (!String(url).endsWith("/submessage")) return original(url, init);
+      maximumInFlight = Math.max(maximumInFlight, ++inFlight);
+      const question = JSON.parse(new URLSearchParams(init?.body as URLSearchParams).get("content")!).question;
+      sent.push(question);
+      if (sent.length === 1) await new Promise<void>(resolve => { finish = resolve; });
+      inFlight--;
+      return Response.json({ result: "success" });
+    });
+    for (let attempt = 0; attempt < 20; attempt++) {
+      gateway.resolveOption.mockRejectedValueOnce(new Error("network unavailable"));
+      await expect(answer()).rejects.toThrow("network unavailable");
+    }
+    expect(sent).toEqual(["Couldn't submit - tap again or reply in text"]);
+    if (mode === "terminal") {
+      expect(await answer()).toMatchObject({ status: "answered" });
+      await gateway.registerChannelDelivery.mock.calls[0][0].finalize("Cancelled");
+    }
+    finish();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sent).toEqual(["Couldn't submit - tap again or reply in text", mode === "terminal"
+      ? "Answered: Production by Alice" : "Couldn't submit - tap again or reply in text"]);
+    if (mode === "retry") {
+      expect(await answer()).toMatchObject({ status: "answered" });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sent.at(-1)).toBe("Answered: Production by Alice");
+      expect(sent).toHaveLength(3);
+    }
+    expect(maximumInFlight).toBe(1);
+    expect(gateway.resolveOption).toHaveBeenCalledTimes(21);
+  });
+
   it("does not wait for a stalled terminal edit after successful settlement", async () => {
     vi.useFakeTimers();
     register();

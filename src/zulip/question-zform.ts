@@ -41,7 +41,7 @@ type ZulipQuestionBinding = {
   expiresAt: number;
   terminal: boolean;
   resolving: boolean;
-  poll?: { client: ZulipClient; displayOptions: string[]; customInput: boolean; addedOptions: Map<string, string>; logWarn?: (message: string) => void; expired?: boolean; editQueue?: Promise<void> };
+  poll?: { client: ZulipClient; displayOptions: string[]; customInput: boolean; addedOptions: Map<string, string>; logWarn?: (message: string) => void; expired?: boolean; editQueue?: Promise<void>; pendingHeading?: string };
   restored?: boolean;
   durable?: DurableRecord;
   durableReady?: Promise<void>;
@@ -810,11 +810,21 @@ export class ZulipQuestionZformStore {
   private updatePoll(binding: ZulipQuestionBinding, question: string): Promise<void> {
     const poll = binding.poll;
     if (!poll) return Promise.resolve();
-    const edit = () => this.sendPollEdit(binding, question);
-    const pending = poll.editQueue ? poll.editQueue.then(edit) : edit();
-    poll.editQueue = pending;
-    void pending.then(() => { if (poll.editQueue === pending) poll.editQueue = undefined; });
-    return pending;
+    if (poll.editQueue) {
+      poll.pendingHeading = question;
+      return poll.editQueue;
+    }
+    const drain = async () => {
+      let heading: string | undefined = question;
+      while (heading !== undefined) {
+        await this.sendPollEdit(binding, heading);
+        heading = poll.pendingHeading;
+        poll.pendingHeading = undefined;
+      }
+      poll.editQueue = undefined;
+    };
+    poll.editQueue = drain();
+    return poll.editQueue;
   }
 
   private async sendPollEdit(binding: ZulipQuestionBinding, question: string): Promise<void> {

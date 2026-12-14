@@ -3,7 +3,7 @@ import type { ZulipClient } from "./client.js";
 import { deleteKeyedStoreIf, updateKeyedStore, type ConditionalStore, type StateAuthority } from "./keyed-store.js";
 export type DurableRecord = {
   kind: "approval" | "question" | "draft" | "card"; accountId: string; scope: string; generation: string;
-  messageId: string; companionId?: string; sessionKey?: string; revision?: number; hash?: string;
+  messageId: string; companionId?: string; sessionKey?: string; revision?: number; hash?: string; messageCreatedAt?: number;
   id?: string; approvalKind?: "exec" | "plugin"; decisions?: string[]; emojis?: [string, string][];
   nonce?: string; senderHash?: string; optionHashes?: string[]; expiresAt: number;
   terminalState?: "reserved" | "source-deleted";

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import {
   addZulipReaction,
@@ -15,6 +16,9 @@ import {
   fetchZulipMessages,
   registerZulipQueue,
   fingerprintZulipQueueRegistration,
+  getZulipEditLimit,
+  setZulipEditLimit,
+  zulipQueueRegistrationBody,
   removeZulipReaction,
   searchZulipMessages,
   sendZulipStreamMessage,
@@ -289,6 +293,34 @@ describe("resource ID validation", () => {
 });
 
 describe("registerZulipQueue", () => {
+  it("isolates edit limits by account and normalized realm and clears unknown values", () => {
+    setZulipEditLimit("limit-a", "https://realm.test/", null);
+    setZulipEditLimit("limit-b", "https://realm.test", 180);
+    setZulipEditLimit("limit-a", "https://other.test", 300);
+    expect(getZulipEditLimit("limit-a", "https://realm.test")).toBeNull();
+    expect(getZulipEditLimit("limit-b", "https://realm.test/")).toBe(180);
+    expect(getZulipEditLimit("limit-a", "https://other.test/")).toBe(300);
+    setZulipEditLimit("limit-a", "https://realm.test", undefined);
+    expect(getZulipEditLimit("limit-a", "https://realm.test/")).toBeUndefined();
+    expect(getZulipEditLimit("limit-b", "https://realm.test")).toBe(180);
+  });
+  it("keeps the 2026.12.0 queue fingerprint independent of fetch-only fields", () => {
+    const params = { eventTypes: ["message", "reaction"] };
+    const body = zulipQueueRegistrationBody(params);
+    expect(body.has("fetch_event_types")).toBe(true);
+    const withFetch = fingerprintZulipQueueRegistration(params);
+    body.delete("fetch_event_types");
+    const withoutFetch = createHash("sha256").update(body.toString()).digest("hex");
+    expect(withFetch).toBe(withoutFetch);
+    expect(withFetch).toBe("cecac6493c95095b59ca28fc2800e8d3f5e547626e81870a27d44ff3901cef1d");
+  });
+  it.each([[120, 120], [null, null], [0, null], [undefined, undefined]])("captures realm edit limit %s", async (limit, expected) => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(jsonResponse({ result: "success", queue_id: "q", realm_message_content_edit_limit_seconds: limit }));
+    const client = createZulipClient({ baseUrl: "https://zulip.example.test", email: "bot@example.test", apiKey: "test", fetchImpl });
+    await registerZulipQueue(client, { eventTypes: ["message"] });
+    expect(getZulipEditLimit("default", client.baseUrl)).toBe(expected);
+    expect(JSON.parse(new URLSearchParams(String(fetchImpl.mock.calls[0][1]?.body)).get("fetch_event_types")!)).toContain("realm");
+  });
   it("fingerprints actual registration parameters, canonicalizing event types but not local stream policy", () => {
     const fingerprint = fingerprintZulipQueueRegistration({ eventTypes: ["message", "reaction"], streams: ["a"] });
     expect(fingerprintZulipQueueRegistration({ eventTypes: ["reaction", "message"], streams: ["b"] })).toBe(fingerprint);

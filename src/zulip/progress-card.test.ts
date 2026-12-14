@@ -1,9 +1,146 @@
 import { describe, it, expect, vi } from "vitest";
 import { validateProgressCardEvent, ZulipProgressCards } from "./progress-card.js";
-import { createZulipClient } from "./client.js";
+import { createZulipClient, registerZulipQueue, setZulipEditLimit } from "./client.js";
 import { durableBindings, bindingScope, type DurableRecord } from "./durable-bindings.js";
 const event = (revision: number | null, markdown = "Working") => ({ toolName: "progress_card", params: { markdown }, result: { details: { revision, steps: null } } });
 describe("progress card trust boundary", () => {
+  it("retains an unlimited realm limit when a fresh outbound client rebinds the route", async () => {
+    vi.useFakeTimers();
+    const methods: string[] = [];
+    const registered = createZulipClient({ baseUrl: "https://zulip.test/", email: "bot@test", apiKey: "test", fetchImpl: async () => new Response(JSON.stringify({ result: "success", queue_id: "q", realm_message_content_edit_limit_seconds: null })) });
+    const fresh = createZulipClient({ baseUrl: "https://zulip.test", email: "bot@test", apiKey: "test", fetchImpl: async (_url, init) => { methods.push(init?.method ?? ""); return new Response(JSON.stringify({ result: "success", id: 42 })); } });
+    const cards = new ZulipProgressCards();
+    try {
+      await registerZulipQueue(registered, { eventTypes: ["message"] }, "rebind");
+      const route = { accountId: "rebind", client: fresh, enabled: () => true, conversation: { kind: "stream" as const, stream: "18", topic: "rebind" } };
+      cards.bind("rebind", route);
+      cards.accept(event(1), "rebind"); await vi.advanceTimersByTimeAsync(700_300);
+      cards.bind("rebind", { ...route, client: createZulipClient({ baseUrl: "https://zulip.test/", email: "bot@test", apiKey: "test", fetchImpl: fresh.fetchImpl }) });
+      cards.accept(event(2, "Changed"), "rebind"); await vi.advanceTimersByTimeAsync(300);
+      expect(methods).toEqual(["POST", "PATCH"]);
+    } finally { cards.stop(); vi.useRealTimers(); }
+  });
+  it.each([45, 60, 120])("keeps the existing card for a short %s-second edit window", async limit => {
+    vi.useFakeTimers();
+    const methods: string[] = [];
+    const client = createZulipClient({ baseUrl: "https://zulip.test", email: "bot@test", apiKey: "test", fetchImpl: async (_url, init) => { methods.push(init?.method ?? ""); return new Response(JSON.stringify({ result: "success", id: 42 })); } });
+    setZulipEditLimit("short", client.baseUrl, limit);
+    const cards = new ZulipProgressCards();
+    try {
+      cards.bind("short", { accountId: "short", client, enabled: () => true, conversation: { kind: "stream", stream: "18", topic: "short" } });
+      cards.accept(event(1), "short"); await vi.advanceTimersByTimeAsync((limit + 1) * 1000);
+      cards.accept(event(2, "Changed"), "short"); await vi.advanceTimersByTimeAsync(300);
+      expect(methods).toEqual(["POST", "PATCH"]);
+    } finally { cards.stop(); vi.useRealTimers(); }
+  });
+  it("does not hand off unchanged content past the deadline threshold", async () => {
+    vi.useFakeTimers();
+    const methods: string[] = [];
+    const client = createZulipClient({ baseUrl: "https://zulip.test", email: "bot@test", apiKey: "test", fetchImpl: async (_url, init) => { methods.push(init?.method ?? ""); return new Response(JSON.stringify({ result: "success", id: 42 })); } });
+    setZulipEditLimit("unchanged", client.baseUrl, 180);
+    const cards = new ZulipProgressCards();
+    try {
+      cards.bind("unchanged", { accountId: "unchanged", client, enabled: () => true, conversation: { kind: "stream", stream: "18", topic: "unchanged" } });
+      cards.accept(event(1), "unchanged"); await vi.advanceTimersByTimeAsync(120_300);
+      cards.accept(event(2), "unchanged"); await vi.advanceTimersByTimeAsync(300);
+      expect(methods).toEqual(["POST"]);
+      cards.accept(event(3, "Changed"), "unchanged"); await vi.advanceTimersByTimeAsync(300);
+      expect(methods).toEqual(["POST", "POST", "PATCH"]);
+    } finally { cards.stop(); vi.useRealTimers(); }
+  });
+  it("hands off on an update near the edit deadline, never while idle", async () => {
+    vi.useFakeTimers();
+    const calls: { method?: string; url: string; content: string | null }[] = [];
+    const client = createZulipClient({ baseUrl: "https://zulip.test", email: "bot@test", apiKey: "test", fetchImpl: async (url, init) => {
+      calls.push({ method: init?.method, url: String(url), content: new URLSearchParams(String(init?.body)).get("content") });
+      return new Response(JSON.stringify({ result: "success", id: calls.length === 1 ? 42 : 99 }));
+    } });
+    setZulipEditLimit("handoff", client.baseUrl, 180);
+    const cards = new ZulipProgressCards();
+    try {
+      cards.bind("handoff", { accountId: "handoff", client, enabled: () => true, conversation: { kind: "stream", stream: "18", topic: "handoff" } });
+      cards.accept(event(1), "handoff"); await vi.advanceTimersByTimeAsync(300);
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(calls).toHaveLength(1);
+      cards.accept(event(2, "Updated"), "handoff"); await vi.advanceTimersByTimeAsync(300);
+      expect(calls.map(call => call.method)).toEqual(["POST", "POST", "PATCH"]);
+      expect(calls[1].content).toContain("Updated");
+      expect(calls[2].url).toContain("/messages/42");
+      expect(calls[2].content).toContain("continued below");
+      cards.accept(event(3, "Final"), "handoff"); await vi.advanceTimersByTimeAsync(300);
+      expect(calls[3].url).toContain("/messages/99");
+    } finally { cards.stop(); vi.useRealTimers(); }
+  });
+  it.each([{ limit: null, delay: 700_000, expected: ["POST", "PATCH"] }, { limit: undefined, delay: 540_000, expected: ["POST", "POST", "PATCH"] }])("uses the unlimited/default realm policy ($limit)", async ({ limit, delay, expected }) => {
+    vi.useFakeTimers();
+    const methods: string[] = [];
+    const client = createZulipClient({ baseUrl: "https://zulip.test", email: "bot@test", apiKey: "test", fetchImpl: async (_url, init) => { methods.push(init?.method ?? ""); return new Response(JSON.stringify({ result: "success", id: methods.length === 1 ? 42 : 99 })); } });
+    setZulipEditLimit("policy", client.baseUrl, limit);
+    const cards = new ZulipProgressCards();
+    try {
+      cards.bind("policy", { accountId: "policy", client, enabled: () => true, conversation: { kind: "stream", stream: "18", topic: "policy" } });
+      cards.accept(event(1), "policy"); await vi.advanceTimersByTimeAsync(300 + delay);
+      cards.accept(event(2, "Changed"), "policy"); await vi.advanceTimersByTimeAsync(300);
+      expect(methods).toEqual(expected);
+    } finally { cards.stop(); vi.useRealTimers(); }
+  });
+  it("hands off a recovered card using its persisted creation time", async () => {
+    vi.useFakeTimers();
+    const calls: { url: string; method?: string }[] = [];
+    const client = createZulipClient({ baseUrl: "https://zulip.test", email: "bot@test", apiKey: "test", fetchImpl: async (url, init) => { calls.push({ url: String(url), method: init?.method }); return new Response(JSON.stringify({ result: "success", id: 99 })); } });
+    setZulipEditLimit("default", client.baseUrl, 180);
+    const record: DurableRecord = { kind: "card", accountId: "default", scope: bindingScope(client), generation: "old", messageId: "42", sessionKey: "recovered", revision: 1, expiresAt: Date.now() + 600_000, messageCreatedAt: Date.now() - 121_000 };
+    const spies = [vi.spyOn(durableBindings, "get").mockResolvedValue(record), vi.spyOn(durableBindings, "claim").mockImplementation(async (_key, value) => ({ ...value, generation: "new" })), vi.spyOn(durableBindings, "current").mockResolvedValue(true), vi.spyOn(durableBindings, "save").mockResolvedValue(true)];
+    const cards = new ZulipProgressCards();
+    try {
+      cards.bind("recovered", { accountId: "default", client, enabled: () => true, conversation: { kind: "stream", stream: "18", topic: "one" } });
+      cards.accept(event(2, "Updated"), "recovered"); await vi.advanceTimersByTimeAsync(300);
+      expect(calls.map(c => c.method)).toEqual(["POST", "PATCH"]);
+      expect(calls[1].url).toContain("/messages/42");
+      expect(spies[3]).toHaveBeenCalledWith("card:recovered", expect.objectContaining({ messageId: "99", messageCreatedAt: expect.any(Number) }));
+    } finally { cards.stop(); spies.forEach(spy => spy.mockRestore()); vi.useRealTimers(); }
+  });
+  it("keeps the new card after a continuation edit fails", async () => {
+    vi.useFakeTimers();
+    const calls: { url: string; method?: string }[] = [];
+    const logDebug = vi.fn();
+    const client = createZulipClient({ baseUrl: "https://zulip.test", email: "bot@test", apiKey: "test", fetchImpl: async (url, init) => {
+      calls.push({ url: String(url), method: init?.method });
+      if (calls.length === 3) return new Response(JSON.stringify({ result: "error" }), { status: 403 });
+      return new Response(JSON.stringify({ result: "success", id: calls.length === 1 ? 42 : 99 }));
+    } });
+    setZulipEditLimit("failed-marker", client.baseUrl, 180);
+    const cards = new ZulipProgressCards();
+    try {
+      cards.bind("failed-marker", { accountId: "failed-marker", client, logDebug, enabled: () => true, conversation: { kind: "stream", stream: "18", topic: "one" } });
+      cards.accept(event(1), "failed-marker"); await vi.advanceTimersByTimeAsync(120_300);
+      cards.accept(event(2, "Changed"), "failed-marker"); await vi.advanceTimersByTimeAsync(300);
+      cards.accept(event(3, "Final"), "failed-marker"); await vi.advanceTimersByTimeAsync(300);
+      expect(calls.map(c => c.method)).toEqual(["POST", "POST", "PATCH", "PATCH"]);
+      expect(calls[3].url).toContain("/messages/99"); expect(logDebug).toHaveBeenCalledOnce();
+    } finally { cards.stop(); vi.useRealTimers(); }
+  });
+  it("serializes a concurrent update while a handoff POST is in flight", async () => {
+    vi.useFakeTimers();
+    const calls: { url: string; method?: string }[] = [];
+    let release!: () => void; let entered!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const client = createZulipClient({ baseUrl: "https://zulip.test", email: "bot@test", apiKey: "test", fetchImpl: async (url, init) => {
+      calls.push({ url: String(url), method: init?.method });
+      if (calls.length === 2) { entered(); await new Promise<void>(resolve => { release = resolve; }); }
+      return new Response(JSON.stringify({ result: "success", id: calls.length === 1 ? 42 : 99 }));
+    } });
+    setZulipEditLimit("race", client.baseUrl, 180);
+    const cards = new ZulipProgressCards();
+    try {
+      cards.bind("race", { accountId: "race", client, enabled: () => true, conversation: { kind: "stream", stream: "18", topic: "race" } });
+      cards.accept(event(1), "race"); await vi.advanceTimersByTimeAsync(120_300);
+      cards.accept(event(2, "Second"), "race"); await vi.advanceTimersByTimeAsync(300); await started;
+      cards.accept(event(3, "Final"), "race"); await vi.advanceTimersByTimeAsync(300); release(); await vi.advanceTimersByTimeAsync(300);
+      expect(calls.map(c => c.method)).toEqual(["POST", "POST", "PATCH", "PATCH"]);
+      expect(calls[2].url).toContain("/messages/42"); expect(calls[3].url).toContain("/messages/99");
+    } finally { cards.stop(); vi.useRealTimers(); }
+  });
   it("renders account-specific active emoji, preserves other markers and dedupes unchanged text", async () => {
     vi.useFakeTimers();
     const calls: { method?: string; content: string; topic: string | null }[] = [];

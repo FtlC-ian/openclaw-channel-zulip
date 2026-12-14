@@ -6647,6 +6647,52 @@ describe("reaction continuation ingress", () => {
       }
     }, 30000);
 
+    it("replays a pending reaction after admission finalization commits then rejects", async () => {
+      vi.stubEnv("OPENCLAW_ALLOW_MULTI_GATEWAY", "");
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      state.autoAbort = false;
+      state.account.config.reactionTriggers = { enabled: true };
+      const fixture = await realIngressFixture();
+      const reaction = { id: 3, type: "reaction", op: "add", message_id: 98410000, user_id: 123, emoji_name: "fast_forward", reaction_type: "unicode_emoji" };
+      state.client.request.mockImplementation(async (path: string) => path === "/users/123"
+        ? { result: "success", user: { user_id: 123, email: "user8@zlp.pubnerd.app", full_name: "Ian F", is_bot: false } }
+        : { result: "success", message: { ...fixture.message(reaction.message_id), sender_id: 999 } });
+      getZulipEventsWithRetryMock.mockImplementation(async (_client, params) => ({ result: "success", events: params.lastEventId < 3 ? [reaction] : [] }));
+      const enqueue = fixture.raw.enqueue;
+      let enqueueFailed = false;
+      fixture.raw.enqueue = async (...args: any[]) => {
+        const result = await enqueue(...args);
+        if (!enqueueFailed) { enqueueFailed = true; throw new Error("enqueue committed then rejected"); }
+        return result;
+      };
+      const open = state.core.state!.openKeyedStore.getMockImplementation()!;
+      let finalized = false;
+      state.core.state!.openKeyedStore.mockImplementation(options => {
+        const store = open(options);
+        if (options.namespace !== "zulip.reaction-triggers.v1") return store;
+        return { ...store, update: async (...args: any[]) => {
+          const result = await store.update(...args);
+          if (!finalized && result && (await store.lookup(args[0]))?.pendingAdmissions?.length === 0) {
+            finalized = true;
+            throw new Error("finalization committed then rejected");
+          }
+          return result;
+        } };
+      });
+      const controller = new AbortController();
+      const runtime = { log: vi.fn(), error: vi.fn(), exit: vi.fn() };
+      const running = runMonitorOnce(controller, runtime);
+      try {
+        await pumpUntil(() => finalized);
+        await pumpUntil(async () => (await fixture.raw.listPending({ limit: "all" })).length === 0);
+        expect(fixture.admissions).toHaveLength(1);
+        expect(state.core.channel.inbound.dispatch).toHaveBeenCalledTimes(1);
+        expect(runtime.error).toHaveBeenCalledWith(expect.stringContaining("finalization committed then rejected"));
+      } finally {
+        controller.abort(); await running; await fixture.dispose(); state.client.request.mockReset();
+      }
+    }, 30000);
+
     it("replays 251 physical pending rows without count pruning and blocks a new reaction before claiming", async () => {
       vi.stubEnv("OPENCLAW_ALLOW_MULTI_GATEWAY", "");
       const fixture = await realIngressFixture();

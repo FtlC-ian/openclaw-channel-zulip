@@ -2707,8 +2707,11 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
           }
           durableAccepted = accepted.kind === "accepted";
           if (message.reactionTriggerKey && reactionClaimed) {
-            await finishReactionTriggerAdmission(reactionLedger!, bindingScope(client) + ":" + account.accountId, message.reactionTriggerKey);
-            if (accepted.kind === "pending") schedulePendingDurableReplay(acceptedDurableId);
+            try {
+              await finishReactionTriggerAdmission(reactionLedger!, bindingScope(client) + ":" + account.accountId, message.reactionTriggerKey);
+            } finally {
+              if (accepted.kind === "pending") schedulePendingDurableReplay(acceptedDurableId);
+            }
           }
           if (
             accepted.kind === "pending" &&

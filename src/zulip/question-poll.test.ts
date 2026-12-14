@@ -12,10 +12,10 @@ vi.mock("openclaw/plugin-sdk/question-gateway-runtime", () => ({ questionGateway
 const questionId = "ask_0123456789abcdef0123456789abcdef";
 const values = ["Staging", "Production"];
 const conversation = { kind: "stream" as const, stream: "4", topic: "deploys" };
-const payload = (labels = values) => ({ channelData: { askUser: { questionId, optionValues: values } },
+const payload = (labels = values, optionValues = values, id = questionId) => ({ channelData: { askUser: { questionId: id, optionValues } },
   presentation: { title: "Where\n now?", blocks: [{ type: "buttons" as const,
     buttons: [1, 0].map(index => ({ label: labels[index],
-      action: { type: "question" as const, questionId, optionValue: values[index] } })),
+      action: { type: "question" as const, questionId: id, optionValue: optionValues[index] } })),
   }] as MessagePresentation["blocks"] } });
 
 let store: ZulipQuestionZformStore;
@@ -57,10 +57,16 @@ beforeEach(() => {
 });
 afterEach(() => { store.clear(); vi.useRealTimers(); vi.restoreAllMocks(); });
 
-function register() {
-  const preparation = store.prepare(payload(), "poll")!;
+function allowCustomInput(input: ReturnType<typeof payload>) {
+  const block = input.presentation.blocks.find(block => block.type === "buttons")!;
+  block.buttons.push({ label: "Other…", action: { type: "question", questionId: input.channelData.askUser.questionId, intent: "custom-input" } });
+  return input;
+}
+
+function register(input = allowCustomInput(payload()), sourceMessageId = "9001") {
+  const preparation = store.prepare(input, "poll")!;
   expect(store.register({ preparation, accountId: "default", conversation, authorizedSenderId: "alice@example.test",
-    sourceMessageId: "9001", sourceText: preparation.pollContent!, client, logWarn: log })).toBe(true);
+    sourceMessageId, sourceText: preparation.pollContent!, client, logWarn: log })).toBe(true);
   return preparation;
 }
 const event = (overrides: Partial<ZulipEvent> = {}): ZulipEvent => ({ id: 1, type: "submessage", msg_type: "widget",
@@ -73,7 +79,7 @@ async function answer(vote = event(), accountId = "default") {
 }
 
 describe("native poll question bindings", () => {
-  it.each(["Staging", "1"])("shows option descriptions while resolving canonical typed reply %s", async text => {
+  it.each(["Staging", "1", "Staging: quick and cheap", "(1) Staging: quick and cheap"])("shows option descriptions while resolving canonical typed reply %s", async text => {
     const input = payload();
     input.presentation.blocks.unshift({ type: "text", text: "- Staging: quick and cheap\n- Production\n\nReply with the number or option text." });
     const preparation = store.prepare(input, "poll")!;
@@ -83,6 +89,283 @@ describe("native poll question bindings", () => {
     expect(await store.intercept({ cfg: {}, message: { accountId: "default", conversation, senderId: identity.email, text } }))
       .toMatchObject({ status: "answered", optionValue: "Staging" });
     expect(gateway.resolveOption).toHaveBeenCalledWith(expect.objectContaining({ optionValue: "Staging" }));
+  });
+
+  const added = (option = "BBQ", sender_id = 8, idx = 1) => event({ sender_id, content: JSON.stringify({ type: "new_option", idx, option }) });
+  const addedVote = (sender_id = 8, key = "8,1") => event({ sender_id, content: JSON.stringify({ type: "vote", key, vote: 1 }) });
+
+  it.each([false, true])("disambiguates cross-form collisions with Other=%s", async customInput => {
+    const options = ["Staging", "Staging: quick"];
+    const input = payload(options, options);
+    if (customInput) allowCustomInput(input);
+    input.presentation.blocks.unshift({ type: "text", text: "- Staging: quick\n- Staging: quick\n\nReply with the number or option text." });
+    register(input);
+    const reply = (text: string) => store.intercept({ cfg: {}, message: { accountId: "default", conversation, senderId: identity.email, text } });
+    expect(await reply("sTaGiNg: QuIcK")).toMatchObject({ status: "rejected" });
+    expect(gateway.resolveOption).not.toHaveBeenCalled();
+    expect(await reply("(1) Staging: quick")).toMatchObject({ status: "answered", optionValue: "Staging" });
+  });
+
+  it.each([false, true])("routes display-only ambiguity as ordinary text with Other=%s", async customInput => {
+    const input = payload(["Same", "Same"]);
+    register(customInput ? allowCustomInput(input) : input);
+    const message = { accountId: "default", conversation, senderId: identity.email, text: "Same" };
+    expect(store.recognizes(message)).toBe(false);
+    expect(await store.intercept({ cfg: {}, message })).toEqual({ recognized: false });
+    expect(gateway.resolveOption).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("does not let an older answered poll swallow active display ambiguity with Other=%s", async customInput => {
+    register(payload(["Same", "Production"], values, "ask_1123456789abcdef0123456789abcdef"), "9002");
+    const message = { accountId: "default", conversation, senderId: identity.email, text: "Same" };
+    expect(await store.intercept({ cfg: {}, message })).toMatchObject({ status: "answered" });
+    const input = payload(["Same", "Same"]);
+    register(customInput ? allowCustomInput(input) : input);
+    expect(await store.intercept({ cfg: {}, message })).toEqual({ recognized: false });
+    expect(store.recognizes(message)).toBe(false);
+    expect(gateway.resolveOption).toHaveBeenCalledOnce();
+    expect(await store.intercept({ cfg: {}, message: { ...message, text: "(2) Same" } })).toMatchObject({ status: "answered", optionValue: "Production" });
+  });
+
+  it("passes terminal poll ambiguity through instead of issuing a stale notice", async () => {
+    register(payload(["Staging", "Staging"]));
+    const message = { accountId: "default", conversation, senderId: identity.email, text: "1" };
+    expect(await store.intercept({ cfg: {}, message })).toMatchObject({ status: "answered" });
+    const ambiguous = { ...message, text: "Staging" };
+    expect(await store.intercept({ cfg: {}, message: ambiguous })).toEqual({ recognized: false });
+    expect(store.recognizes(ambiguous)).toBe(false);
+    expect(gateway.resolveOption).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    { text: "2 weeks", labels: ["2 weeks", "weeks"], options: ["2 weeks", "weeks"] },
+    { text: "10 minutes", labels: ["10 minutes", "Later"], options: ["Soon", "Later"] },
+    { text: "(2) Later", labels: ["(2) Later", "Later"], options: ["(2) Later", "Later"] },
+  ])("prefers a whole poll label or display match for $text", async ({ text, labels, options }) => {
+    register(payload(labels, options));
+    const message = { accountId: "default", conversation, senderId: identity.email, text };
+    expect(await store.intercept({ cfg: {}, message })).toMatchObject({ status: "answered", optionValue: options[0] });
+    expect(gateway.resolveOption).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ optionValue: options[0] }));
+  });
+
+  it.each([
+    { text: "(2) something unrelated" },
+    { text: "10 minutes" },
+    { text: "5" },
+    { text: "3" },
+    { text: "(2) Staging" },
+    { text: "something unrelated", html: '<ol start="10"><li>something unrelated</li></ol>' },
+  ])("passes unmatched numbered poll replies through: $text ($html)", async selection => {
+    register();
+    const message = { accountId: "default", conversation, senderId: identity.email, ...selection };
+    expect(await store.intercept({ cfg: {}, message })).toEqual({ recognized: false });
+    expect(store.recognizes(message)).toBe(false);
+    expect(gateway.resolveOption).not.toHaveBeenCalled();
+  });
+
+  it("protects a mismatched ordered-list reply when core would see a canonical label", async () => {
+    register();
+    const message = { accountId: "default", conversation, senderId: identity.email, text: "Staging",
+      html: '<ol start="2"><li>Staging</li></ol>' };
+    expect(store.recognizes(message)).toBe(true);
+    expect(await store.intercept({ cfg: {}, message })).toMatchObject({ status: "rejected" });
+    expect(gateway.resolveOption).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("settles the sole matching poll despite a display collision on another with Other=%s", async customInput => {
+    const firstQuestionId = "ask_1123456789abcdef0123456789abcdef";
+    const input = payload(["Same", "Same"], values, firstQuestionId);
+    register(customInput ? allowCustomInput(input) : input, "9002");
+    register(payload(["Same", "Production"]));
+    const message = { accountId: "default", conversation, senderId: identity.email, text: "Same" };
+    expect(store.recognizes(message)).toBe(true);
+    expect(await store.intercept({ cfg: {}, message })).toMatchObject({ status: "answered", optionValue: "Staging" });
+    expect(gateway.resolveOption).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ questionId, optionValue: "Staging" }));
+  });
+
+  it("passes a number through when it would select options on two open polls", async () => {
+    register(payload(values, values, "ask_1123456789abcdef0123456789abcdef"), "9002");
+    register();
+    const message = { accountId: "default", conversation, senderId: identity.email, text: "2" };
+    expect(await store.intercept({ cfg: {}, message })).toEqual({ recognized: false });
+    expect(store.recognizes(message)).toBe(false);
+    expect(gateway.resolveOption).not.toHaveBeenCalled();
+  });
+
+  it("requires the displayed prefix to disambiguate identical presentation labels", async () => {
+    const preparation = store.prepare(payload(["Same", "Same"]), "poll")!;
+    store.register({ preparation, accountId: "default", conversation, authorizedSenderId: identity.email,
+      sourceMessageId: "9001", sourceText: preparation.pollContent!, client });
+    const message = { accountId: "default", conversation, senderId: identity.email };
+    expect(await store.intercept({ cfg: {}, message: { ...message, text: "(2) Same" } })).toMatchObject({ optionValue: "Production" });
+  });
+
+  it("falls back to labels for a malformed options block", async () => {
+    const input = payload();
+    input.presentation.blocks.unshift({ type: "text", text: "- Staging: quick\n- Unexpected: bad\n\nReply with the number or option text." });
+    const preparation = store.prepare(input, "poll")!;
+    expect(preparation.pollContent!.split("\n").slice(1)).toEqual(["(1) Staging", "(2) Production"]);
+    store.register({ preparation, accountId: "default", conversation, authorizedSenderId: identity.email,
+      sourceMessageId: "9001", sourceText: preparation.pollContent!, client });
+    expect(await store.intercept({ cfg: {}, message: { accountId: "default", conversation, senderId: identity.email, text: "Production" } }))
+      .toMatchObject({ status: "answered", optionValue: "Production" });
+  });
+
+  it("settles an authorized added-option vote as trimmed free text", async () => {
+    register();
+    await answer(added("  BBQ  "));
+    expect(gateway.resolveOption).not.toHaveBeenCalled();
+    expect(await answer(addedVote())).toMatchObject({ status: "answered", optionValue: "BBQ" });
+    expect(gateway.resolveOption).toHaveBeenCalledWith(expect.objectContaining({ optionValue: "BBQ", senderId: identity.email }));
+    expect(edits[0].question).toBe("Answered: BBQ by Alice");
+  });
+
+  it("ignores someone else's added option even when the authorized user votes", async () => {
+    register();
+    Object.assign(identity, { user_id: 9, email: "mallory@example.test" });
+    await answer(added("BBQ", 9));
+    Object.assign(identity, { user_id: 8, email: "alice@example.test" });
+    await answer(addedVote(8, "9,1"));
+    expect(gateway.resolveOption).not.toHaveBeenCalled();
+    expect(await answer()).toMatchObject({ status: "answered" });
+  });
+
+  it("ignores a non-authorized vote on the authorized user's added option", async () => {
+    register();
+    await answer(added());
+    Object.assign(identity, { user_id: 9, email: "mallory@example.test" });
+    await answer(addedVote(9));
+    expect(gateway.resolveOption).not.toHaveBeenCalled();
+    Object.assign(identity, { user_id: 8, email: "alice@example.test" });
+    expect(await answer(addedVote())).toMatchObject({ status: "answered" });
+  });
+
+  it("does not settle new_option or an unvote", async () => {
+    register();
+    await answer(added());
+    await answer(event({ content: JSON.stringify({ type: "vote", key: "8,1", vote: 0 }) }));
+    expect(gateway.resolveOption).not.toHaveBeenCalled();
+    expect(edits).toEqual([]);
+    expect(await answer(addedVote())).toMatchObject({ status: "answered" });
+  });
+
+  it.each(["canned", "typed"])("first added answer wins a race against %s", async kind => {
+    register();
+    await answer(added());
+    let release!: () => void;
+    gateway.resolveOption.mockImplementationOnce(async request => {
+      await new Promise<void>(resolve => { release = resolve; });
+      return { status: "answered", optionValue: request.optionValue };
+    });
+    const pending = answer(addedVote());
+    await vi.waitFor(() => expect(gateway.resolveOption).toHaveBeenCalledTimes(1));
+    if (kind === "canned") await answer();
+    else await store.intercept({ cfg: {}, message: { accountId: "default", conversation, senderId: identity.email, text: "Production" } });
+    release();
+    expect(await pending).toMatchObject({ status: "answered", optionValue: "BBQ" });
+    expect(gateway.resolveOption).toHaveBeenCalledTimes(1);
+    await answer(addedVote());
+    expect(gateway.resolveOption).toHaveBeenCalledTimes(1);
+  });
+
+  it("ignores added-option votes after expiry", async () => {
+    vi.useFakeTimers();
+    register();
+    await answer(added());
+    await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
+    await answer(addedVote());
+    expect(gateway.resolveOption).not.toHaveBeenCalled();
+  });
+
+  it.each(["canned", "typed"])("an in-flight %s answer wins against an added-option vote", async kind => {
+    register();
+    await answer(added());
+    let release!: () => void;
+    gateway.resolveOption.mockImplementationOnce(async request => {
+      await new Promise<void>(resolve => { release = resolve; });
+      return { status: "answered", optionValue: request.optionValue };
+    });
+    const pending = kind === "canned" ? answer() : store.intercept({ cfg: {}, message: {
+      accountId: "default", conversation, senderId: identity.email, text: "Production" } });
+    await vi.waitFor(() => expect(gateway.resolveOption).toHaveBeenCalledTimes(1));
+    await answer(addedVote());
+    release();
+    expect(await pending).toMatchObject({ status: "answered", optionValue: "Production" });
+    await answer(addedVote());
+    expect(gateway.resolveOption).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["account", "realm", "conversation", "source author"])("does not track an added option from a mismatched %s", async mismatch => {
+    register();
+    if (mismatch === "conversation") target.subject = "elsewhere";
+    if (mismatch === "source author") target.sender_id = "555";
+    await store.readVote({ event: added(), accountId: mismatch === "account" ? "other" : "default",
+      client: mismatch === "realm" ? { ...client, baseUrl: "https://elsewhere.test" } : client, botUserId: "999" });
+    target.subject = "deploys";
+    target.sender_id = "999";
+    await answer(addedVote());
+    expect(gateway.resolveOption).not.toHaveBeenCalled();
+    await answer(added());
+    expect(await answer(addedVote())).toMatchObject({ status: "answered", optionValue: "BBQ" });
+  });
+
+  it("preserves trimmed answer text and bounds the literal added-answer heading", async () => {
+    register();
+    const text = `**BBQ**\n[link](https://example.test) ${"x".repeat(1000)}`;
+    await answer(added(`  ${text}  `));
+    expect(await answer(addedVote())).toMatchObject({ optionValue: text });
+    expect(edits[0].question.length).toBeLessThanOrEqual(512);
+    expect(edits[0].question).toMatch(/^Answered: \*\*BBQ\*\* \[link\]\(https:\/\/example\.test\)/u);
+    expect(edits[0].question).not.toContain("\n");
+  });
+
+  it.each(["vote", "typed"])("preserves a canned heading after a %s answer", async via => {
+    const options = ["Staging", "Release_#1*"];
+    register(payload(options, options));
+    if (via === "vote") await answer();
+    else await store.intercept({ cfg: {}, message: { accountId: "default", conversation,
+      senderId: identity.email, senderName: "Alice", text: "2" } });
+    expect(edits[0].question).toBe("Answered: Release_#1* by Alice");
+  });
+
+  it.each(["added", "canned", "typed", "expiry", "external answer", "external expiry", "cancel", "already terminal", "denied", "clear"])(
+    "releases recorded text on %s", async transition => {
+      vi.useFakeTimers();
+      const { nonce } = register();
+      await answer(added());
+      // Terminal votes are already inert on the public API; inspect the retained map itself.
+      const entries = store["bindings"].get(nonce)!.poll!.addedOptions;
+      expect(entries.size).toBe(1);
+      if (transition === "added") await answer(addedVote());
+      else if (transition === "expiry") await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
+      else if (transition === "typed") await store.intercept({ cfg: {}, message: { accountId: "default", conversation, senderId: identity.email, text: "2" } });
+      else if (transition === "clear") store.clear();
+      else if (transition === "already terminal" || transition === "denied") {
+        gateway.resolveOption.mockResolvedValueOnce({ status: transition === "denied" ? "denied" : "already-terminal" });
+        await answer();
+      } else if (transition === "canned") await answer();
+      else await gateway.registerChannelDelivery.mock.calls[0][0].finalize(
+        transition === "external answer" ? "Answered" : transition === "external expiry" ? "Timed out" : "Cancelled");
+      expect(entries.size).toBe(0);
+    },
+  );
+
+  it("retains the first text for a duplicate added key below the cap", async () => {
+    register();
+    await answer(added("Original"));
+    await answer(added("Replacement"));
+    expect(await answer(addedVote())).toMatchObject({ optionValue: "Original" });
+  });
+
+  it("bounds added-option count and rejects overlong text without truncating answers", async () => {
+    register();
+    await answer(added("x".repeat(4097)));
+    await answer(addedVote());
+    expect(gateway.resolveOption).not.toHaveBeenCalled();
+    for (let idx = 0; idx < 65; idx++) await answer(added(`Choice ${idx}`, 8, idx));
+    await answer(addedVote(8, "8,64"));
+    expect(gateway.resolveOption).not.toHaveBeenCalled();
+    expect(await answer(addedVote(8, "8,63"))).toMatchObject({ optionValue: "Choice 63" });
   });
 
   it("normalizes description splitlines before assigning canned indices", async () => {
@@ -283,7 +566,6 @@ describe("native poll question bindings", () => {
   });
 
   it.each([
-    ["new option", { type: "new_option", idx: 1, option: "Injected" }],
     ["user key", { type: "vote", key: "8,1", vote: 1 }],
     ["unvote", { type: "vote", key: "canned,1", vote: -1 }],
     ["zero toggle", { type: "vote", key: "canned,1", vote: 0 }],

@@ -1,5 +1,153 @@
 # Phase 1 native poll questions
 
+## Add-option answers and displayed-text replies (#149 / #162)
+
+Structural constraints: poll bindings remain memory-only; new options cannot mutate
+canonical `optionValues` or zform behavior. Source/user lookups keep their existing
+deadline and error classification. Only a vote enters the monitor's existing
+authorization path; recording an option never settles or dispatches a user turn.
+The ordered submessage loop awaits recording before processing the next vote.
+No queue acknowledgement, ingress, broker, dependency or core API changes.
+
+- Added options are eligible only when the presentation includes a structured
+  question button for the same question ID with `intent: "custom-input"` (core's
+  Other button). Reply guidance is not an eligibility signal. An authenticated
+  expected sender's `new_option` records `<sender_id>,<idx>` on that live,
+  account/realm/conversation/source-checked poll. Only that same sender's
+  `vote:1` on the recorded key can submit it. Options authored by somebody else
+  remain ignored even when the expected sender votes: accepting third-party text
+  would lose the requested provenance of a personally authored Other answer.
+- Each binding retains at most 64 added options, each at most 4,096 UTF-16 code
+  units. Empty/whitespace-only and oversized options are ignored, not silently
+  truncated into different answers. Duplicate keys retain their original text.
+  The map is cleared on terminal transition or removal. Answers preserve the
+  authored text, trimmed. Headings normalize whitespace and are capped at 512
+  UTF-16 code units including `Answered: ` and ` by <name>` (name capped at 100).
+  Canned and user-authored punctuation is preserved: Zulip 13.4's
+  [`render_question`](https://github.com/zulip/zulip/blob/13.4/web/src/poll_widget.ts#L108-L121)
+  inserts it with `.text(question)`, so Markdown, HTML and mentions are literal.
+- A new option alone and unvotes never answer. Added votes use the same resolving,
+  terminal, deadline and late-authorizer handling as canned votes. A permanent
+  Gateway invalid-answer or `question.resolve` schema rejection consumes the
+  added vote, releases the resolving lock and logs a warning without editing the
+  heading. Transient failures still defer the queue prefix and retry. Internal
+  added-option controls require monitor vote provenance and cannot be typed to
+  bypass it. Gateway settlement remains the cross-surface first-answer arbiter.
+- Whole-text matches are checked case-insensitively across canonical labels and
+  actual capped display text (`label: description`) before numeric parsing, so
+  labels such as `2 weeks` are not mistaken for indices. Otherwise a numbered
+  poll reply selects only an index from 1 to N, with no following text or text
+  matching that same option. Mismatches and out-of-range numbers pass through
+  as ordinary text (Other when permitted, otherwise normal agent handling).
+  Display-only ambiguity also passes through, with or without Other, and does
+  not count as a match/conflict against another open question. Multiple real
+  poll matches select nothing and pass through. If the reply also
+  matches a canonical label, it must be numbered or rephrased: core would
+  otherwise resolve that label as a declared option, even with Other enabled.
+  The same protection applies when ordered-list HTML carries an index that
+  disagrees with the canonical label in plain text. Malformed presentation
+  option blocks retain the label-only fallback. Zform has the identical
+  digit-leading-label bug and shares only the trivial whole-text-first fix;
+  its existing numbered/list rejection and cross-question behavior remain.
+
+### PR #163 final cycle: typed replies are not discarded
+
+Structural scope: matching/recognition only; canonical option values, Gateway
+settlement, sender authorization, monitor dispatch, poll lifecycle and zform
+durability are unchanged. Existing uncommitted regression edits were reviewed
+and retained, with recognition coverage for the sole cross-question match.
+No new public or test-only seam was introduced.
+
+Manual test-value gate: store entry-point tests own exact-label/display priority,
+unmatched numbered pass-through, cross-question display collisions and recognition
+agreement. Existing canonical-collision/list tests preserve the core-parser guard;
+the zform regression independently demonstrates its identical numeric precedence
+bug. SDK doubles prove canonical resolution requests/no write, not live Gateway
+Other settlement or Zulip UI behavior. Existing monitor tests remain the owner
+of ordinary dispatch. No reviewer was arranged in this final cycle.
+
+Fail-before against unchanged production at `105facaa678ea65ad6c891797e94e150290fb921`:
+**2 files failed; 14 failed / 154 passed (168 tests)**, exit 1. In particular,
+`2 weeks` selected the wrong option, unmatched `(2) something unrelated` and
+`10 minutes` were rejected, and display collisions blocked another question's
+real match. Log: `/Volumes/WorkingSpace/openclaw/tmp/zulip163-final-red.log`.
+
+Final verification: **42 Vitest files / 1,321 tests**, **15/15 Node script
+tests**, TypeScript/build, manifest consistency, **36 SDK specifiers** and
+`git diff --check` passed. Logs: `zulip163-final-{focused,full,build}.log` in
+the same task TMPDIR. Existing dependencies only; no install, push, comment,
+configuration change, deployment or reviewer request. Generated local Node
+compile-cache metadata was relocated to task TMPDIR, not committed.
+
+### Free-text settlement evidence (pinned OpenClaw 2026.9.6)
+
+The SDK **does** support the existing free-text write; `customInput:true` is only
+the transition that retains the question for later typing, not a settlement API.
+Inspection paths below are under the checkout's `node_modules/openclaw/dist/`:
+
+1. `normalizeAgentHarnessUserInputAnswer` in `gateway-question-D6Akq99v.mjs`
+   recognizes canonical answers first and otherwise normalizes an Other answer
+   to its trimmed text. The same module calls `buildAgentQuestionAnswers` and
+   invokes `question.resolve`.
+2. `buildAgentQuestionAnswers` in `gateway-question-dispatch-DH-pccWf.mjs` constructs
+   `{answers:{[questionId]:[text]}}` for that typed path.
+3. `resolveQuestionOverGateway` in `question-gateway-runtime-BkHZrpr2.mjs` forwards an explicit `optionValue`
+   verbatim into exactly that same `question.resolve` answers shape, after calling
+   the supplied authorizer. It does not require an explicit value to be a declared
+   option. `validateAnswers` in `question-manager-qGFSWUta.mjs` trims/canonicalizes values and
+   rejects unknown options only when `isOther` is false. Core remains the owner of
+   that permission and first-wins settlement.
+4. [`ZulipQuestionZformStore.intercept`](../src/zulip/question-zform.ts) selects the
+   recorded trimmed text and uses that existing SDK writer. No invented
+   `freeText`, custom RPC or ordinary-agent dispatch is used for a poll tap.
+
+### PR #163 review cycle 2: test-value ledger
+
+The `test-value-audit` skill is unavailable; these checks use the existing store
+and real-storage monitor fixtures. No test-only production API was added.
+
+| Contract | Primary boundary and regression evidence |
+| --- | --- |
+| Other eligibility; permanent and transient vote outcomes | The real-storage monitor checkpoint fixture covers missing Other, both permanent Gateway rejection shapes, and a transient settlement. Permanent cases advance directly to cursor 9; transient uses cursor 3 to replay the vote. Also checks edits, warning and no ingress or ordinary dispatch. |
+| Numbered and ambiguous replies | Store recognition and interception test cross-form collisions with and without Other, mismatched numbered text, and display-only ambiguity with Other. Store tests assert no Gateway write for ambiguous input; pinned core source establishes why canonical-label collisions must not be forwarded. |
+| Bound added-option retention | Store terminal fixtures inspect the existing retained map because the public vote API already ignores terminal entries regardless of retention. A standalone duplicate-key case exercises the first-write rule below the cap and complements the capacity test. |
+| Literal headings | Store tests inspect the outbound submessage on both canned paths and a long added answer. Zulip source establishes literal web rendering; tests do not assert live web/mobile behavior. |
+| Reference accuracy | Pinned SDK and plugin symbols were checked directly; symbol references replace brittle line ranges. |
+
+### Test-value gate
+
+`test-value-audit` was searched and explicitly requested; it is unavailable to
+this agent. Manual contract ledger:
+
+| Contract / credible regression | Primary owner and overlap disposition | Evidence |
+| --- | --- | --- |
+| Added text is submitted only after its author's affirmative vote | Store public readVote → intercept boundary, HTTP source/user checks and SDK arguments; replaces obsolete assertion that new_option never performs lookups | Trimmed BBQ answers once; new_option/unvote alone makes no call; unknown user keys still ignored |
+| Current policy, sender and source scope cannot be bypassed | Existing outbound → real monitor policy matrix extended with poll-added, not a new authorization harness; store owns distinct account/realm/conversation/source-author provenance | Stream/DM permitted; revoked pairing, group allowlist, command access, disabled DM/group never settle or dispatch; third-party/non-authorized additions/votes ignored |
+| First answer wins and terminal/expired controls are inert | Store deferred SDK races in both directions with canned and typed answers, plus fake-clock expiry; existing Gateway result tests retain terminal/denied/error ownership | One settlement and terminal edit; no later added vote can write |
+| Text bounds and safe heading preserve the actual answer | Store entry points and actual edit HTTP body, no exported helper | Markdown/newlines/long accepted text unchanged in SDK argument but safe bounded heading; 65th option and >4096-unit text ignored |
+| Displayed descriptions map to canonical values without ambiguous choice | Existing description fixture expanded with both displayed forms; duplicate-label fixture proves prefix disambiguation | Canonical Staging/Production SDK argument; malformed block retains label-only fallback |
+| Ack-prefix, bounded deadlines, classification and zform compatibility | Existing full suites remain primary owners; no duplicated storage/deadline suite | Full verification below |
+
+Baseline proof uses unchanged production from `6420718e81b7e1f32faac8d22cad2e33f49c2e09`
+with the new tests. Negative safety cases and the malformed fallback already pass
+baseline by design; they are preservation contracts, not fabricated regressions.
+No new public or test-only seam was added. Checked production prepare/register,
+readVote, recognizes/intercept, send and monitor callers; token parsing remains
+private. Transport/SDK doubles prove plugin requests, not live UI or core resumption.
+Live smoke and any independent review remain parent-owned; no reviewer was arranged.
+
+Verification receipts: logs `zulip149-added-{red-final,focused,full,build}.log`
+under `/Volumes/WorkingSpace/openclaw/tmp`. All commands use that `TMPDIR` and
+dependencies copied with `cp -cR` from the previous poll worktree. No install,
+push, external comment, configuration change or deployment.
+
+Final fail-before: **16 failed / 368 passed** across the store and monitor files
+against unchanged `6420718` production (exit 1). Final green: **42 Vitest files /
+1,286 tests**, **15/15 Node script tests**; build passed TypeScript, manifest
+consistency and **36 SDK specifiers**; `git diff --check` passed. The earlier
+focused green log has 383 tests, before the final duplicate-display fixture;
+the full green log includes all 384 store/monitor cases.
+
 ## Structural constraints (before implementation)
 
 - Gateway `questionGatewayRuntime.resolveOption` owns question/session settlement;

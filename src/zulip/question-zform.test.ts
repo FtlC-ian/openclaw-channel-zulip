@@ -342,6 +342,22 @@ describe("ZulipQuestionZformStore resolution", () => {
     expect(mocks.resolveOption).toHaveBeenCalledWith(expect.objectContaining({ optionValue }));
   });
 
+  it("prefers a digit-leading canonical zform label over a numbered reply", async () => {
+    const store = new ZulipQuestionZformStore();
+    const optionValues = ["2 weeks", "weeks"];
+    register(store, { payload: {
+      channelData: { askUser: { questionId, optionValues } },
+      presentation: { blocks: [{ type: "buttons", buttons: optionValues.map(optionValue => ({
+        label: optionValue, action: { type: "question", questionId, optionValue },
+      })) }] },
+    } });
+    mocks.resolveOption.mockResolvedValueOnce({ status: "answered", questionId, optionValue: "2 weeks" });
+    const message = { accountId: "default", conversation: { kind: "stream" as const, stream: "debbie", topic: "deploys" },
+      senderId: "alice@example.test", text: "2 weeks" };
+    expect(await store.intercept({ cfg: {}, message })).toMatchObject({ status: "answered", optionValue: "2 weeks" });
+    expect(mocks.resolveOption).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ optionValue: "2 weeks" }));
+  });
+
   it.each([
     ["index/value disagreement", "2. Staging", undefined, true],
     ["ordered-list index/value disagreement", "Staging", '<ol start="2"><li>Staging</li></ol>', true],
@@ -411,6 +427,42 @@ describe("ZulipQuestionZformStore resolution", () => {
       status: "stale",
     });
     expect(mocks.resolveOption).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    { text: "10 minutes" },
+    { text: "- groceries\n- laundry", html: "<ul><li>groceries</li><li>laundry</li></ul>" },
+    { text: "7" },
+    { text: "unrelated prose" },
+  ])("passes unrelated replies through after a finished zform: $text", async reply => {
+    const store = new ZulipQuestionZformStore();
+    register(store);
+    const identity = { accountId: "default", conversation: { kind: "stream" as const, stream: "debbie", topic: "deploys" },
+      senderId: "alice@example.test" };
+    try {
+      expect(await store.intercept({ cfg: {}, message: { ...identity, text: "Staging" } })).toMatchObject({ status: "answered" });
+      const message = { ...identity, ...reply };
+      expect(await store.intercept({ cfg: {}, message })).toEqual({ recognized: false });
+      expect(store.recognizes(message)).toBe(false);
+      expect(mocks.resolveOption).toHaveBeenCalledOnce();
+    } finally { store.clear(); }
+  });
+
+  it("keeps a sole finished canonical label stale but passes multiple terminal matches through", async () => {
+    const store = new ZulipQuestionZformStore();
+    const message = { accountId: "default", conversation: { kind: "stream" as const, stream: "debbie", topic: "deploys" },
+      senderId: "alice@example.test", text: "Staging" };
+    try {
+      register(store);
+      expect(await store.intercept({ cfg: {}, message })).toMatchObject({ status: "answered" });
+      expect(store.recognizes(message)).toBe(true);
+      expect(await store.intercept({ cfg: {}, message })).toMatchObject({ status: "stale" });
+      register(store, { sourceMessageId: "9002" });
+      expect(await store.intercept({ cfg: {}, message })).toMatchObject({ status: "answered" });
+      expect(await store.intercept({ cfg: {}, message })).toEqual({ recognized: false });
+      expect(store.recognizes(message)).toBe(false);
+      expect(mocks.resolveOption).toHaveBeenCalledTimes(2);
+    } finally { store.clear(); }
   });
 
   it("consumes an expired matching fallback without resolving it", async () => {

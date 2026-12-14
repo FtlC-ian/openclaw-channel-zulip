@@ -1156,6 +1156,7 @@ describe("reaction continuation ingress", () => {
     state.account.config = initial.channels.zulip;
     state.autoAbort = false;
     state.abortController = controller;
+    approvalObserverMocks.request.mockResolvedValue([{ id: "9f832b3e-561c-47df-a95c-beb76511a55a" }]);
     await approvalModule.zulipApprovalReactions.register({
       cfg: initial, accountId: "default", messageId: "approval-100", client: state.client, sourceText: "Approval required",
       payload: buildApprovalPendingReplyPayload({ approvalId: "9f832b3e-561c-47df-a95c-beb76511a55a", approvalSlug: "9f832b3e", text: "Approval required", allowedDecisions: ["allow-once", "deny"] }),
@@ -1209,6 +1210,120 @@ describe("reaction continuation ingress", () => {
       expect(approvalObserverMocks.stop).toHaveBeenCalled();
       expect(state.core.channel.reply.dispatchReplyWithBufferedBlockDispatcher).not.toHaveBeenCalled();
     } finally { controller.abort(); observe.mockRestore(); }
+  });
+
+  it("retries failed observer construction with exponential backoff capped at sixty seconds", async () => {
+    const { startZulipApprovalObserver } = await import("./approval-reactions.js");
+    const success = approvalObserverMocks.create.getMockImplementation()!;
+    let attempts = 0;
+    approvalObserverMocks.create.mockImplementation(async options => {
+      if (++attempts <= 8) throw new Error("transient Gateway bootstrap failure");
+      return success(options);
+    });
+    const onRestored = vi.fn();
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout", "Date"] });
+    const observer = await startZulipApprovalObserver({ cfg: { channels: { zulip: { allowFrom: ["ian@example.test"] } } } as any, accountId: "default", onRestored, onError: vi.fn() });
+    try {
+      expect(await observer.restorationReady).toBe(false);
+      for (const delay of [1000, 2000, 4000, 8000, 16000, 32000, 60000, 60000]) {
+        const count = attempts;
+        await vi.advanceTimersByTimeAsync(delay - 1);
+        expect(attempts).toBe(count);
+        await vi.advanceTimersByTimeAsync(1);
+        await vi.waitFor(() => expect(attempts).toBe(count + 1));
+      }
+      await vi.waitFor(() => expect(onRestored).toHaveBeenCalledTimes(1));
+      await vi.advanceTimersByTimeAsync(60000);
+      expect(attempts).toBe(9);
+      observer();
+      await vi.advanceTimersByTimeAsync(60000);
+      expect(attempts).toBe(9);
+    } finally { observer(); vi.useRealTimers(); }
+  });
+
+  it.each(["close", "paused"])("finalizes an existing prompt on Gateway %s recovery with real restoration", async route => {
+    const { startZulipApprovalObserver, zulipApprovalReactions } = await import("./approval-reactions.js");
+    const { durableBindings } = await import("./durable-bindings.js");
+    const { buildApprovalPendingReplyPayload } = await import("openclaw/plugin-sdk/approval-runtime");
+    const cfg = { channels: { zulip: { allowFrom: ["ian@example.test"] } } } as any;
+    const record = { kind: "approval", accountId: "default", scope: "hash", generation: "new", messageId: "10", id: "req-1", approvalKind: "exec", decisions: ["allow-once", "deny"], emojis: [["check", "allow-once"]], expiresAt: Date.now() + 60000 } as any;
+    const claim = vi.spyOn(durableBindings, "claim").mockImplementation(async (_key, value) => ({ ...value, generation: "new" }));
+    const records = vi.spyOn(durableBindings, "records").mockResolvedValue([{ key: 'approval:["default","10"]', record }]);
+    const current = vi.spyOn(durableBindings, "current").mockResolvedValue(true);
+    const remove = vi.spyOn(durableBindings, "remove").mockResolvedValue();
+    await zulipApprovalReactions.register({ cfg, accountId: "default", client: state.client, messageId: "10", sourceText: "Approval required", payload: buildApprovalPendingReplyPayload({ approvalId: "req-1", approvalKind: "exec", text: "Approval required", allowedDecisions: ["allow-once", "deny"] }) });
+    approvalObserverMocks.request.mockResolvedValue([{ id: "req-1" }]);
+    approvalObserverMocks.create.mockImplementation(async () => ({ stop: approvalObserverMocks.stop, request: approvalObserverMocks.request }));
+    const start = approvalObserverMocks.start.getMockImplementation();
+    approvalObserverMocks.start.mockImplementation(async () => approvalObserverMocks.create.mock.calls.at(-1)![0].onHelloOk());
+    state.editZulipMessage.mockClear();
+    const onRestored = vi.fn();
+    const onUnavailable = vi.fn();
+    const onError = vi.fn();
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout", "Date"] });
+    const observer = await startZulipApprovalObserver({ cfg, accountId: "default", zulipClient: state.client, onRestored, onUnavailable, onError });
+    try {
+      const ready = await observer.restorationReady;
+      expect(onError.mock.calls).toEqual([]);
+      expect(ready).toBe(true);
+      expect(state.editZulipMessage).not.toHaveBeenCalled();
+      const callbacks = approvalObserverMocks.create.mock.calls[0][0];
+      approvalObserverMocks.request.mockResolvedValue([]);
+      if (route === "close") { callbacks.onClose(1006, "connection lost"); callbacks.onHelloOk(); }
+      else { callbacks.onReconnectPaused({ reason: "retry exhausted" }); await vi.advanceTimersByTimeAsync(1000); }
+      await vi.waitFor(() => expect(onRestored).toHaveBeenCalledTimes(2));
+      expect(onUnavailable.mock.calls.length).toBeGreaterThanOrEqual(2);
+      expect(state.editZulipMessage).toHaveBeenCalledWith(state.client, expect.objectContaining({ messageId: "10", content: expect.stringContaining("Expired or already resolved") }));
+      expect(zulipApprovalReactions.recognizesCommand({ accountId: "default", text: "/approve req-1 deny" })).toBe(false);
+      expect(approvalGatewayMocks.resolve).not.toHaveBeenCalled();
+    } finally { observer(); zulipApprovalReactions.clearAccount("default"); claim.mockRestore(); records.mockRestore(); current.mockRestore(); remove.mockRestore(); approvalObserverMocks.start.mockImplementation(start ?? (() => {})); vi.useRealTimers(); }
+  });
+
+  it("disposes the reconcile timer and abort listener when initial config resolution rejects", async () => {
+    const { startZulipApprovalObserver } = await import("./approval-reactions.js");
+    const controller = new AbortController();
+    const remove = vi.spyOn(controller.signal, "removeEventListener");
+    vi.useFakeTimers();
+    try {
+      await expect(startZulipApprovalObserver({ cfg: {}, getConfig: () => { throw new Error("initial config unavailable"); }, accountId: "default", abortSignal: controller.signal, onError: vi.fn() })).rejects.toThrow("initial config unavailable");
+      expect(vi.getTimerCount()).toBe(0);
+      expect(remove).toHaveBeenCalledWith("abort", expect.any(Function));
+    } finally { controller.abort(); vi.clearAllTimers(); vi.useRealTimers(); remove.mockRestore(); }
+  });
+
+  it.each(["records", "list", "claim", "terminal-current"])("disposal cancels real restoration paused at %s without repopulation or cleanup", async boundary => {
+    const { startZulipApprovalObserver, zulipApprovalReactions } = await import("./approval-reactions.js");
+    const { durableBindings, bindingScope } = await import("./durable-bindings.js");
+    const cfg = { channels: { zulip: { allowFrom: ["ian@example.test"] } } } as any;
+    const record = { kind: "approval", accountId: "default", scope: bindingScope(state.client), generation: "old", messageId: "10", id: "req-1", approvalKind: "exec", decisions: ["allow-once", "deny"], emojis: [["check", "allow-once"]], expiresAt: Date.now() + 60000 } as const;
+    let release!: () => void;
+    const pause = new Promise<void>(resolve => { release = resolve; });
+    let reached!: () => void;
+    const paused = new Promise<void>(resolve => { reached = resolve; });
+    const wait = async (name: string) => { if (name === boundary) { reached(); await pause; } };
+    const records = vi.spyOn(durableBindings, "records").mockImplementation(async () => { await wait("records"); return [{ key: 'approval:["default","10"]', record: record as any }]; });
+    const claim = vi.spyOn(durableBindings, "claim").mockImplementation(async (_key, value) => { await wait("claim"); return { ...value, generation: "new" }; });
+    const current = vi.spyOn(durableBindings, "current").mockImplementation(async () => { await wait("terminal-current"); return true; });
+    const remove = vi.spyOn(durableBindings, "remove").mockResolvedValue();
+    const restore = vi.spyOn(zulipApprovalReactions, "restore");
+    approvalObserverMocks.request.mockImplementation(async () => { await wait("list"); return boundary === "terminal-current" ? [] : [{ id: "req-1" }]; });
+    state.editZulipMessage.mockClear();
+    const onRestored = vi.fn();
+    const observer = await startZulipApprovalObserver({ cfg, accountId: "default", zulipClient: state.client, onRestored, onError: vi.fn() });
+    try {
+      await paused;
+      observer();
+      zulipApprovalReactions.clearAccount("default");
+      const claimsAtDisposal = claim.mock.calls.length;
+      release();
+      await restore.mock.results[0].value;
+      await Promise.resolve();
+      expect(claim).toHaveBeenCalledTimes(claimsAtDisposal);
+      expect(zulipApprovalReactions.recognizesCommand({ accountId: "default", text: "/approve req-1 deny" })).toBe(false);
+      expect(state.editZulipMessage).not.toHaveBeenCalled();
+      expect(remove).not.toHaveBeenCalled();
+      expect(onRestored).not.toHaveBeenCalled();
+    } finally { release(); observer(); zulipApprovalReactions.clearAccount("default"); records.mockRestore(); claim.mockRestore(); current.mockRestore(); remove.mockRestore(); restore.mockRestore(); }
   });
 
   it("ignores stale observer callbacks after live approvers are removed during restoration", async () => {
@@ -6390,6 +6505,7 @@ describe("reaction continuation ingress", () => {
       const controller = new AbortController();
       try {
         await registerApproval();
+        approvalObserverMocks.request.mockResolvedValue([{ id: approvalId }]);
         state.sendMessageZulip.mockClear();
         state.addZulipReaction.mockClear();
         state.removeZulipReaction.mockClear();

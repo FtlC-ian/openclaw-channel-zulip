@@ -301,8 +301,8 @@ it changes. Teardown clears it. A future public config subscription could replac
 the timer without changing the observer's authorization/readiness contract.
 
 The observer invokes only `exec.approval.list` and/or `plugin.approval.list`, once
-per supported kind represented in durable approval records, on hello/reconnect. With no
-records it makes no RPC requests. Terminal events are received through the SDK
+per supported kind represented in durable or existing in-memory approval bindings,
+on hello/reconnect. With neither it makes no RPC requests. Terminal events are received through the SDK
 client callbacks, not a separate subscription RPC. Resolution remains a separate
 approval-control path; observation never resolves approvals.
 
@@ -400,6 +400,42 @@ of their contracts. No test-only production seam was introduced; the observer is
 called by the monitor and the restoration store by the observer. Mocked rejection
 tests prove channel handling. The isolated 12.10 wire probe independently proves
 the host's authorization behavior for supported and unclassified RPCs.
+
+PR #182 review-cycle-one regression audit:
+
+| Contract | Owner and evidence |
+| --- | --- |
+| Revocation during durable lookup | Real command/settlement path with a paused generation read: fetch live config after that read; resolver is never called after revocation. One fail-before case |
+| Observer disposal during restoration | Real observer and restoration, not a mocked restore: pause record read, list RPC, claim, or terminal-generation read; dispose/clear the account; no later claims, binding repopulation, terminal edit, or durable deletion. Four fail-before cases |
+| Cancellation inside durable deletion | Real DurableBindings and conditional-store adapter: cancellation while opening/observing cannot reach compare-and-apply. Two fail-before cases; the optional current-authority callback is production-used by restoration cleanup |
+| Unsupported-row observability/preservation | Extend the existing kind-restoration tests instead of duplicating them; require one diagnostic and no unsupported claim/delete. Add a 20-row sanitization/bounds case. Four fail-before cases; at most eight distinct 32-character sanitized labels plus an aggregate remainder, with per-restore counts and no IDs, keys or records |
+| Initial setup rejection | Public observer startup with a throwing live-config reader: rejects, removes the abort listener and leaves no timer. One fail-before case |
+| Reconciliation of existing bindings | Real restoration rechecks fresh lists even when the binding is already in memory, including a memory-only binding without a durable row. Resolved/expired prompts finalize without another resolution or duplicate claim. Three fail-before cases |
+| Gateway reconnect recovery | Real observer/restoration handles close → SDK reconnect hello and reconnect-paused → fresh client → hello; readiness drops and a prompt resolved while disconnected finalizes. Two fail-before cases |
+| Failed construction retry | Public observer starts with eight controlled bootstrap failures, then succeeds; attempts wait 1/2/4/8/16/32/60/60 seconds, stop retrying after success, and stop on disposal. One fail-before case |
+
+All eighteen cases failed against the published `edd9210` implementation and pass
+after the fixes. Existing pending-approval authorization/shutdown fixtures now
+return their pending IDs from the Gateway list instead of contradicting their
+registered prompts with an empty list; their original side-effect and authorization
+assertions are unchanged. Existing
+late-restoration, expiry, authorization and generation tests retain their separate
+contracts. Restoration checks its observer signal after awaited reads and before
+new claims, cleanup or binding writes; claims/deletions also carry current-write
+authority into durable storage. Target registration here has no persistent
+`openStore` and writes its in-memory target synchronously before returning its
+promise, so there is no delayed target-store write after account clearing.
+
+Each hello starts restoration with a fresh signal combined with the observer's
+signal. Close aborts that hello's restoration and clears readiness; the SDK owns
+normal socket reconnection and its next hello reconciles both durable and existing
+bindings. If the SDK pauses reconnecting, the manager disposes that client and
+retries with the same capped exponential backoff used for construction failures.
+Desired approvers and active-connection state are separate: an unchanged approver
+set cannot suppress a retry when no active attempt remains. Only one attempt is
+in flight; live approver changes reset the delay, and successful restoration resets
+it for the next failure. Disposal clears the reconciliation timer and cancels any
+in-flight hello restoration. No admin-scope escalation or queue restart is added.
 
 No push, PR publication, package installation, live config edit, live gateway restart or live
 approval was performed by this worker. OG logs were read over SSH; live tests

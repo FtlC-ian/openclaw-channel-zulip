@@ -404,7 +404,7 @@ describe("ZulipQuestionZformStore resolution", () => {
     expect(mocks.resolveOption).not.toHaveBeenCalled();
   });
 
-  it("terminalizes fallback answers and releases duplicate text after core settlement", async () => {
+  it("terminalizes fallback answers and consumes duplicate fallback replies as stale", async () => {
     const store = new ZulipQuestionZformStore();
     register(store);
     mocks.resolveOption.mockResolvedValueOnce({
@@ -422,7 +422,10 @@ describe("ZulipQuestionZformStore resolution", () => {
     await expect(store.intercept({ message, cfg: {} })).resolves.toMatchObject({
       status: "answered",
     });
-    await expect(store.intercept({ message, cfg: {} })).resolves.toEqual({ recognized: false });
+    await expect(store.intercept({ message, cfg: {} })).resolves.toMatchObject({
+      recognized: true,
+      status: "stale",
+    });
     expect(mocks.resolveOption).toHaveBeenCalledOnce();
   });
 
@@ -445,15 +448,15 @@ describe("ZulipQuestionZformStore resolution", () => {
     } finally { store.clear(); }
   });
 
-  it("releases canonical labels with only core-settled bindings", async () => {
+  it("keeps a sole finished canonical label stale but passes multiple terminal matches through", async () => {
     const store = new ZulipQuestionZformStore();
     const message = { accountId: "default", conversation: { kind: "stream" as const, stream: "debbie", topic: "deploys" },
       senderId: "alice@example.test", text: "Staging" };
     try {
       register(store);
       expect(await store.intercept({ cfg: {}, message })).toMatchObject({ status: "answered" });
-      expect(store.recognizes(message)).toBe(false);
-      expect(await store.intercept({ cfg: {}, message })).toEqual({ recognized: false });
+      expect(store.recognizes(message)).toBe(true);
+      expect(await store.intercept({ cfg: {}, message })).toMatchObject({ status: "stale" });
       register(store, { sourceMessageId: "9002" });
       expect(await store.intercept({ cfg: {}, message })).toMatchObject({ status: "answered" });
       expect(await store.intercept({ cfg: {}, message })).toEqual({ recognized: false });

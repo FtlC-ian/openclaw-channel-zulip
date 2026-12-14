@@ -994,7 +994,8 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
       surface: "zulip",
     });
     const isQuestionControl = zulipQuestionZformStore.recognizes(questionMessage);
-    const hasControlCommand = isQuestionControl || core.channel.text.hasControlCommand(approvalCommandText, cfg);
+    const hasOrdinaryControlCommand = core.channel.text.hasControlCommand(approvalCommandText, cfg);
+    const hasControlCommand = isQuestionControl || hasOrdinaryControlCommand;
     const isControlCommand = allowTextCommands && hasControlCommand;
     const useAccessGroups = true;
     const senderAllowedForCommands = isSenderAllowed({
@@ -1080,16 +1081,15 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
         groupId: channelId,
         requireMentionOverride: inboundStreamPolicy?.requireMention ?? messageAccount.requireMention,
       });
-    const shouldBypassMention =
-      isControlCommand && shouldRequireMention && !wasMentioned && commandAuthorized;
-    const effectiveWasMentioned = wasMentioned || shouldBypassMention || oncharTriggered;
+    const mentionedForControl = (control: boolean) => wasMentioned || oncharTriggered ||
+      (control && shouldRequireMention && commandAuthorized);
     const canDetectMention = true;
     const shouldApplyOncharGate =
       oncharEnabled && (kind === "dm" || inboundStreamPolicy?.requireMention !== false);
-    const passesMessageGates =
-      !(shouldApplyOncharGate && !oncharTriggered && !wasMentioned && !isControlCommand) &&
-      !(shouldRequireMention && !effectiveWasMentioned) && Boolean(bodyText);
-    if (!earlyAction && !passesMessageGates) return;
+    const passesMessageGates = (control: boolean) =>
+      !(shouldApplyOncharGate && !oncharTriggered && !wasMentioned && !control) &&
+      !(shouldRequireMention && !mentionedForControl(control)) && Boolean(bodyText);
+    if (!earlyAction && !passesMessageGates(isControlCommand)) return;
 
     if (options.acceptInbound) {
       const admission = await options.acceptInbound();
@@ -1153,7 +1153,9 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
       return;
     }
 
-    if (options.questionVote || !passesMessageGates) return;
+    const ordinaryControlCommand = allowTextCommands && hasOrdinaryControlCommand;
+    if (options.questionVote || !passesMessageGates(ordinaryControlCommand)) return;
+    const effectiveWasMentioned = mentionedForControl(ordinaryControlCommand);
     const uploadUrls = extractZulipUploadUrls(message.content ?? "", baseUrl);
     const mediaPaths: string[] = [];
     const mediaTypes: string[] = [];

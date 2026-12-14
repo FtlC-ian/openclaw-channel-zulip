@@ -59,9 +59,11 @@ conversation only while core may still own the question: an open, unexpired
 binding, or one closed locally by expiry/refused settlement without core
 finalization. A separate in-memory `coreFinalized` flag records every Gateway
 finalizer callback, successful settlement and already-terminal settlement, even
-when the binding was already closed locally. Core-finalized bindings never hold
-ordinary text, including bare in-range numbers and canonical labels; explicit
-stale controls remain consumed. Retention is not evidence of core pending state.
+when the binding was already closed locally. Core-finalized bindings never add
+reinterpretation holds. The established stale-selection path remains separate:
+a sole exact canonical label or valid numeric selection of a finished question
+with nothing active receives the stale notice; multiple terminal matches pass
+through. Explicit stale controls remain consumed.
 
 A bare in-range integer or canonical option text that would otherwise pass
 through is held with rephrase/number/tap guidance, not submitted to a possibly
@@ -70,7 +72,13 @@ later unsafe replies remain held silently, without a timer or extra map. Ordinar
 prose, `10 minutes` (unless itself a declared choice), display-only collisions and
 bullet lists still pass through, as does all ordinary text with no bindings.
 A unique valid local selection retains its existing path. Local expiry alone
-does not prove core has settled; external expiry/finalize does release text.
+does not prove core has settled: core's timeout can exceed the plugin's local
+TTL. Locally expired bindings may therefore hold replies until core finalizes
+or the existing 24-hour terminal retention prunes the binding. The retention
+timer removes it without requiring a new registration; registration pruning
+can also remove expired bindings. Neither retention nor local expiry proves
+core has settled. External expiry/finalize releases reinterpretation holds,
+while the separate stale-selection rules above still apply.
 
 Read-only inspection of installed core's
 `gateway-question-DkyPO7Kh.mjs:9` confirms integer-index precedence followed by
@@ -85,8 +93,8 @@ Test-value ledger: store `recognizes`/`intercept` owns six unsafe combinations
 live display collision, locally expired out-of-range HTML and locally expired
 index disagreement). The real pinned-parser assertions remain. Three real-parser
 ordinary-text cases independently preserve the #163/#168 contract. Existing
-external-expiry and settled duplicate fixtures now release text for poll and
-zform; local-expiry/refused-settlement cases separately prove that a subsequent
+external-expiry fixtures release poll text; settled duplicates preserve the
+stale-selection path for poll and zform. Local-expiry/refused-settlement cases separately prove that a subsequent
 core finalizer releases the hold. No-binding cases retain the empty-store rule.
 The monitor ingress boundary owns normalized `> 2` onchar protection and actual
 notice sends at 0, 59,999 and 60,000 ms; a bare `2` variant independently catches
@@ -114,6 +122,42 @@ test-only seam, dependency, durable schema or approval change. No #161, #157 or
 the imported parser proves real core reinterpretation, not live settlement.
 Independent review and live Zulip/Gateway smoke remain parent-owned. No push,
 external comment or reviewer request was made in this local-only cycle.
+
+### Cycle 3 stale handling and declined-control admission
+
+Fallback matching again includes core-finalized bindings, exactly as before
+cycle 2; only `coreCouldSelect` excludes them. The two zform stale-selection
+tests are restored to their `d7b2711` assertions, as is the overlapping poll
+answered-duplicate assertion. When question interception declines after durable
+admission, monitor reruns ordinary mention/onchar gates without the question
+exemption and computes dispatch mention metadata from ordinary controls only.
+Actual ordinary control-command exemptions are preserved.
+
+Test-value ledger for this cycle:
+
+| Contract / credible regression | Primary owner and overlap disposition | Evidence |
+| --- | --- | --- |
+| Finished duplicate selections stay stale; multiple terminal matches pass through | Restored zform store fixtures own fallback semantics; restored poll fixture independently covers successful native-vote settlement before a typed duplicate | Both zform fixtures fail against `89dbaf8` production, then pass |
+| Finalization during admission cannot leak a question-only gate exemption into dispatch | Monitor ingress fixture uses real store registration/finalizer and durable queue admission; mention and onchar variants prove distinct gates, declined interception, no SDK settlement and no context/dispatch | Both variants fail before fix with one unexpected context call each, then pass |
+| Local expiry may hold until the existing terminal-retention timer removes the binding | Poll store fake-clock fixture proves hold through 24 h minus 1 ms, release at 24 h, and no settlement, without clearing or registering another binding | Passes unchanged production and final code; existing core-finalizer fixture separately owns early release |
+
+Fail-before against `89dbaf8c86aa3f6b1dbfcdc299f6c6551d40df6d`:
+**4 failed, 1 passed, 528 skipped** across 3 files (exit 1). Two stale fixtures
+received unrecognized instead of stale/recognized; both monitor variants built
+context once instead of dropping. The passing case is the retention proof.
+Log: `/Volumes/WorkingSpace/openclaw/tmp/zulip170-cycle3-red.log`.
+Final verification: **42 Vitest files / 1,373 tests passed**, **15 script tests
+passed**, build/TypeScript, manifest and **36 SDK specifiers** passed;
+`git diff --check` passed. Logs: `zulip170-cycle3-full.log` and
+`zulip170-cycle3-build.log` in that same TMPDIR.
+
+Production reference checks confirm monitor is the caller of
+`recognizes`/`intercept`; registration, finalization and retention reuse existing
+store APIs. No new test-only seam, public API, schema or dependency was added.
+The `test-value-audit` skill search and exact read were attempted; the skill is
+unavailable to this agent, so this ledger records the manual gate. SDK mocks
+prove plugin requests/handling, not live core or network settlement. No live
+Zulip smoke, push, external comment or reviewer request was performed.
 
 ### Cycle 2 supplemental whitespace finding
 

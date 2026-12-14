@@ -861,8 +861,8 @@ export class ZulipQuestionZformStore {
   }
 
   private fallbackBindings(message: ZulipQuestionControlMessage): ZulipQuestionBinding[] {
-    return this.identityBindings(message).filter(binding => !binding.coreFinalized && (!binding.poll ||
-      (!binding.poll.expired && (binding.terminal || binding.expiresAt > Date.now()))));
+    return this.identityBindings(message).filter(binding => !binding.poll ||
+      (!binding.poll.expired && (binding.terminal || binding.expiresAt > Date.now())));
   }
 
   private expireBinding(binding: ZulipQuestionBinding, editHeading = true): void {

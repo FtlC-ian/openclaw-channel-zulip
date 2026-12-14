@@ -3034,6 +3034,49 @@ describe("reaction continuation ingress", () => {
     expect(state.core.channel.reply.dispatchReplyWithBufferedBlockDispatcher).not.toHaveBeenCalled();
   });
 
+  it.each(["mention", "onchar"])("regates a declined question reply after core finalizes during admission: %s", async gate => {
+    enableDurableInboundJournal();
+    state.core.channel.commands.shouldHandleTextCommands.mockReturnValue(true);
+    const { zulipQuestionZformStore: store } = await import("./question-zform.js");
+    store.clear();
+    questionRuntimeMocks.registerChannelDelivery.mockClear();
+    questionRuntimeMocks.resolveOption.mockClear();
+    const sender = "user8@zlp.pubnerd.app";
+    state.account.config.allowFrom = [sender];
+    state.account.config.groupAllowFrom = [sender];
+    state.account.requireMention = gate === "mention";
+    if (gate === "onchar") state.account.chatmode = "onchar";
+    state.core.channel.groups.resolveRequireMention.mockImplementation(({ requireMentionOverride }) => requireMentionOverride);
+    const questionId = "ask_0123456789abcdef0123456789abcdef";
+    const preparation = store.prepare({ channelData: { askUser: { questionId, optionValues: ["Staging", "Production"] } },
+      presentation: { blocks: [{ type: "buttons", buttons: ["Staging", "Production"].map(optionValue => ({
+        label: optionValue, action: { type: "question", questionId, optionValue },
+      })) }] } }, "poll")!;
+    store.register({ preparation, accountId: "default", client: state.client,
+      conversation: { kind: "stream", stream: "4", topic: "zulip-plugin-pr" },
+      authorizedSenderId: sender, sourceMessageId: "9100", sourceText: preparation.pollContent! });
+    const queue = state.core.state.openChannelIngressQueue({ accountId: "default" });
+    const enqueue = queue.enqueue.getMockImplementation()!;
+    queue.enqueue.mockImplementationOnce(async (...args: any[]) => {
+      await questionRuntimeMocks.registerChannelDelivery.mock.calls[0][0].finalize("Expired");
+      return enqueue(...args);
+    });
+    const intercept = vi.spyOn(store, "intercept");
+    try {
+      state.pollResponses = [{ result: "success", events: [{ id: 1, type: "message",
+        message: { ...makeChannelMessage(++state.nextQuestionMessageId), content: "2", flags: [] } }] }];
+      await runMonitorOnce();
+      expect(queue.enqueue).toHaveBeenCalledOnce();
+      expect(intercept).toHaveResolvedWith({ recognized: false });
+      expect(questionRuntimeMocks.resolveOption).not.toHaveBeenCalled();
+      expect(state.core.channel.inbound.buildContext).not.toHaveBeenCalled();
+      expect(state.core.channel.reply.dispatchReplyWithBufferedBlockDispatcher).not.toHaveBeenCalled();
+    } finally {
+      intercept.mockRestore();
+      store.clear();
+    }
+  });
+
   describe.each(["native", "mobile", "poll", "poll-added"] as const)("real outbound to inbound %s question controls", (form) => {
     it.each([
       { policy: "allowed stream", dm: false, allowed: true },

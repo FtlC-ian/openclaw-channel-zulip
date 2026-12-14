@@ -160,6 +160,21 @@ describe("native poll question bindings", () => {
     expect(await store.intercept({ cfg: {}, message })).toEqual({ recognized: false });
   });
 
+  it("ends a locally expired binding's hold when terminal retention prunes it", async () => {
+    vi.useFakeTimers();
+    register();
+    await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
+    const message = { accountId: "default", conversation, senderId: identity.email, text: "2" };
+    expect(store.recognizes(message)).toBe(true);
+    expect(await store.intercept({ cfg: {}, message })).toMatchObject({ status: "rejected" });
+    await vi.advanceTimersByTimeAsync(24 * 60 * 60 * 1000 - 1);
+    expect(store.recognizes(message)).toBe(true);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(store.recognizes(message)).toBe(false);
+    expect(await store.intercept({ cfg: {}, message })).toEqual({ recognized: false });
+    expect(gateway.resolveOption).not.toHaveBeenCalled();
+  });
+
   it.each(["2", "Staging", "10 minutes", "- Staging\n- Production"])("passes all text without bindings: %s", async text => {
     const message = { accountId: "default", conversation, senderId: identity.email, text };
     expect(store.recognizes(message)).toBe(false);
@@ -882,7 +897,7 @@ describe("native poll question bindings", () => {
     expect(edits).toHaveLength(1);
   });
 
-  it("releases bare in-range numbers after external expiry and successful settlement", async () => {
+  it("releases typed replies after external expiry but still consumes answered duplicates", async () => {
     register();
     await gateway.registerChannelDelivery.mock.calls[0][0].finalize("Timed out");
     const message = { accountId: "default", conversation, senderId: identity.email, text: "2" };
@@ -891,7 +906,7 @@ describe("native poll question bindings", () => {
     store.clear();
     register();
     await answer();
-    expect(await store.intercept({ cfg: {}, message })).toEqual({ recognized: false });
+    expect(await store.intercept({ cfg: {}, message })).toMatchObject({ status: "stale" });
   });
 
   it.each(["Cancelled", "Timed out"])("keeps external %s finalization visible and ignores later votes", async status => {

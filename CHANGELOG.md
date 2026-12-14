@@ -2,8 +2,27 @@
 
 ## Unreleased
 
-- Resume a still-valid saved Zulip event queue across monitor restarts, requesting a 12-hour idle lifetime by default (`eventQueue.idleTimeoutSeconds`, 1–604800). Expired queues explicitly report an unrecovered gap; no historical scan is performed.
-- Serialize durable inbound admissions at 250 unresolved entries, pause acknowledgments at an unadmitted suffix, and checkpoint ordered progress every 200 events. Reaction triggers reserve capacity before claiming their admission identity.
+## 2026.12.0
+
+### Upgrade notes
+- Durable inbound admission now caps unresolved work at 250 entries per account and pauses polling acknowledgments rather than dropping or evicting older work. Long-stuck agent turns can therefore pause new admissions until they settle.
+- Saved queue resume requests a 12-hour idle lifetime (`idle_queue_timeout`), which needs Zulip feature level 481 (Zulip 13.x). Older servers ignore the parameter and fall back to their default lifetime, so resume across restarts may not apply there.
+- Native poll questions are opt-in (`channels.zulip.questions.widget: "poll"`). The default stays `"zform"`. Turning polls on, or off, causes a single queue re-registration.
+- A replayed `/approve` that is held because approval bindings aren't restored now completes as a logged no-op after 24 hours (measured from local receipt) instead of staying held forever. With no approvers configured, replayed approval controls complete as logged no-ops.
+
+### Features
+- **Survive gateway restarts** (#148, #150): resume a still-valid saved Zulip event queue across monitor restarts, requesting a 12-hour idle lifetime by default (`eventQueue.idleTimeoutSeconds`, 1–604800). Messages sent while the gateway was down are delivered once after restart. Expired queues log an explicit unrecovered gap; no historical backfill is performed.
+- **Phone-friendly questions** (#149, #158, #160): with `questions.widget: "poll"`, single-choice `ask_user` questions are sent as one native Zulip poll, which the Zulip mobile app renders. Option descriptions appear on the poll lines, a vote settles the question through the existing sender authorization, and the heading is edited to `Answered: <choice> by <name>`, `Expired`, or a retry hint.
+- **Your own answer** (#163, #164, #168, #169): on questions that accept a custom answer, the asker can type a reply, or add an option to the poll on web or desktop, and it counts as their free-text answer. Polls that accept custom answers end with "(tap one, or reply with your own answer)". Typed replies reach the agent exactly as typed, without injected topic history.
+- Declare native question input (`agentPrompt.questionInputMode: "buttons"`) so OpenClaw 2026.12+ offers the `ask_user` tool in Zulip conversations. Previously agents asked structured questions in plain text.
+
+### Fixes
+- Serialize durable inbound admissions at 250 unresolved entries, pause acknowledgments at an unadmitted suffix, and checkpoint ordered progress every 200 events. Reaction triggers reserve capacity before claiming their admission identity. Shutdown preservation and replayed `/approve` controls wait for approval-binding restoration and never run side effects early.
+- Report the channel as connected as soon as queue registration or resume succeeds, not only after the first non-empty poll (#161).
+- Hold typed poll replies that OpenClaw's own parser would read as a choice only while that question can still be answered; ordinary replies always reach the agent, and a closed question claims only an exact repeat of one of its choices (#165, #166).
+- Coalesce poll heading edits so at most one is in flight and the latest heading wins (#159).
+- Wake held approval replay when approval bindings restore late, and schedule reaction-trigger replay even when admission finalization fails (#155, #156).
+- Keep Zulip API error codes private to the plugin, so server-supplied codes can't be misread as OpenClaw host error codes; bad-queue detection uses the structured code (#153). Warn once when more than 10 enabled accounts exceed the keyed-store capacity.
 
 ## 2026.11.4
 

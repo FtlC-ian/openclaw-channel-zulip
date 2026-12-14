@@ -685,7 +685,7 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
     );
   }
 
-  const client = createZulipClient({ baseUrl, email, apiKey });
+  const client = createZulipClient({ baseUrl, email, apiKey, cfg, getConfig: () => opts.getConfig?.() ?? cfg });
   const botUser = await fetchZulipMe(client);
   const botUserId = botUser.id;
   const durableInboundIdentity = { realmUrl: baseUrl, botUserId };
@@ -1020,13 +1020,17 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
       senderUserId,
       allowFrom: effectiveGroupAllowFrom,
     });
+    const streamCommandAllowFrom = resolveGroupAllowFromSources({
+      allowFrom: normalizedAllowFrom.filter(entry => entry !== "*"),
+      groupAllowFrom: normalizedGroupAllowFrom,
+    });
     const commandGate = resolveControlCommandGate({
       useAccessGroups,
       authorizers: [
-        { configured: effectiveAllowFrom.length > 0, allowed: senderAllowedForCommands },
+        ...(kind === "dm" ? [{ configured: effectiveAllowFrom.length > 0, allowed: senderAllowedForCommands }] : []),
         {
-          configured: effectiveGroupAllowFrom.length > 0,
-          allowed: groupAllowedForCommands,
+          configured: (kind === "dm" ? effectiveGroupAllowFrom : streamCommandAllowFrom).length > 0,
+          allowed: kind === "dm" ? groupAllowedForCommands : isSenderAllowed({ senderEmail, senderUserId, allowFrom: streamCommandAllowFrom }),
         },
       ],
       allowTextCommands,

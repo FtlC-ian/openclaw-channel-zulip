@@ -397,7 +397,18 @@ describe("native poll question bindings", () => {
     register();
     expect(await answer(added("  BBQ  "))).toMatchObject({ status: "answered", optionValue: "BBQ" });
     expect(gateway.resolveOption).toHaveBeenCalledWith(expect.objectContaining({ optionValue: "BBQ", senderId: identity.email }));
-    expect(edits[0].question).toBe("Answered: BBQ by Alice");
+    await vi.waitFor(() => expect(edits[0]?.question).toBe("Answered: BBQ by Alice"));
+  });
+
+  it("neutralises native poll answer headings and redacts credentials at the outbound boundary", async () => {
+    const secret = "poll-credential-123456";
+    client = createZulipClient({ baseUrl: "https://zulip.example.test", email: "bot@example.test", apiKey: secret, fetchImpl });
+    identity.full_name = "@_**topic**";
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    register();
+    expect(await answer(added(`${secret} @**all**`))).toMatchObject({ status: "answered", optionValue: `${secret} @**all**` });
+    await vi.waitFor(() => expect(edits).toEqual([{ type: "question", question: "Answered: [redacted] @\u200b**all** by @\u200b_**topic**" }]));
+    expect(warn).toHaveBeenCalledTimes(1);
   });
 
   it("settles once when an add and its vote arrive back to back", async () => {
@@ -523,8 +534,9 @@ describe("native poll question bindings", () => {
     register();
     const text = `**BBQ**\n[link](https://example.test) ${"x".repeat(1000)}`;
     expect(await answer(added(`  ${text}  `))).toMatchObject({ optionValue: text });
+    await vi.waitFor(() => expect(edits).toHaveLength(1));
     expect(edits[0].question.length).toBeLessThanOrEqual(512);
-    expect(edits[0].question).toMatch(/^Answered: \*\*BBQ\*\* \[link\]\(https:\/\/example\.test\)/u);
+    expect(edits[0].question).toMatch(/^Answered: \*\*BBQ\*\* \[link\]\(https:\/\/example\.\[redacted\]\)/u);
     expect(edits[0].question).not.toContain("\n");
   });
 
@@ -534,7 +546,7 @@ describe("native poll question bindings", () => {
     if (via === "vote") await answer();
     else await store.intercept({ cfg: {}, message: { accountId: "default", conversation,
       senderId: identity.email, senderName: "Alice", text: "2" } });
-    expect(edits[0].question).toBe("Answered: Release_#1* by Alice");
+    await vi.waitFor(() => expect(edits[0]?.question).toBe("Answered: Release_#1* by Alice"));
   });
 
   it.each(["added", "canned", "typed", "expiry", "external answer", "external expiry", "cancel", "already terminal", "denied", "clear"])(
@@ -616,8 +628,8 @@ describe("native poll question bindings", () => {
     register();
     gateway.resolveOption.mockResolvedValueOnce({ status });
     await answer();
-    expect(edits).toEqual([{ type: "question", question: status === "already-terminal"
-      ? "That question is no longer active." : "That question answer was not accepted." }]);
+    await vi.waitFor(() => expect(edits).toEqual([{ type: "question", question: status === "already-terminal"
+      ? "That question is no longer active." : "That question answer was not accepted." }]));
   });
 
   it("does not expire a poll while its accepted settlement is in flight", async () => {
@@ -635,7 +647,7 @@ describe("native poll question bindings", () => {
     expect(edits).toEqual([]);
     finish();
     expect(await pending).toMatchObject({ status: "answered" });
-    expect(edits[0].question).toBe("Answered: Production by Alice");
+    await vi.waitFor(() => expect(edits[0]?.question).toBe("Answered: Production by Alice"));
   });
 
   it("re-arms after a transient settlement and edits retry guidance without a new message", async () => {
@@ -858,7 +870,7 @@ describe("native poll question bindings", () => {
     expect(await answer(event({ content: JSON.stringify({ type: "vote", key: "canned,1", vote: 1,
       sender_id: 9, sender_email: "mallory@example.test", full_name: "Mallory" }) }))).toMatchObject({ status: "answered" });
     expect(gateway.resolveOption).toHaveBeenCalledWith(expect.objectContaining({ senderId: "alice@example.test" }));
-    expect(edits[0].question).toBe("Answered: Production by Alice");
+    await vi.waitFor(() => expect(edits[0]?.question).toBe("Answered: Production by Alice"));
   });
 
   it("does not reuse an account binding for a different realm or bot transport", async () => {
@@ -921,7 +933,7 @@ describe("native poll question bindings", () => {
     if (mode === "typed") expect(await second).toMatchObject({ status: "stale" });
     else await second;
     expect(gateway.resolveOption).toHaveBeenCalledTimes(1);
-    expect(edits).toEqual([{ type: "question", question: "Answered: Production by Alice" }]);
+    await vi.waitFor(() => expect(edits).toEqual([{ type: "question", question: "Answered: Production by Alice" }]));
   });
 
   it.each([
@@ -933,7 +945,7 @@ describe("native poll question bindings", () => {
     register();
     expect(await store.intercept({ cfg: {}, message: { accountId: "default", conversation,
       senderId: identity.email, senderName: "Alice", ...selection } })).toMatchObject({ status: "answered", optionValue: "Production" });
-    expect(edits).toEqual([{ type: "question", question: "Answered: Production by Alice" }]);
+    await vi.waitFor(() => expect(edits).toEqual([{ type: "question", question: "Answered: Production by Alice" }]));
     await answer();
     expect(gateway.resolveOption).toHaveBeenCalledTimes(1);
   });
@@ -976,7 +988,7 @@ describe("native poll question bindings", () => {
     register();
     await gateway.registerChannelDelivery.mock.calls[0][0].finalize(status);
     await answer();
-    expect(edits).toEqual([{ type: "question", question: status === "Timed out" ? "Expired: reply in text to answer" : status }]);
+    await vi.waitFor(() => expect(edits).toEqual([{ type: "question", question: status === "Timed out" ? "Expired: reply in text to answer" : status }]));
     expect(gateway.resolveOption).not.toHaveBeenCalled();
   });
 });

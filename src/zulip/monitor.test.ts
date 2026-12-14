@@ -4773,6 +4773,7 @@ describe("reaction continuation ingress", () => {
     state.account.config = {
       ...state.account.config,
       dmPolicy: "pairing",
+      groupAllowFrom: ["user8@zlp.pubnerd.app"],
     };
     state.pairingAllowFrom = ["user8@zlp.pubnerd.app"];
     state.pollResponses = [{
@@ -5159,7 +5160,7 @@ describe("reaction continuation ingress", () => {
   });
 
   it.each([
-    { paired: true, expectedDispatches: 1 },
+    { paired: true, expectedDispatches: 0 },
     { paired: false, expectedDispatches: 0 },
   ])("keeps access-group command authorization enabled in open streams (paired=$paired)", async ({ paired, expectedDispatches }) => {
     (state.core.config.commands as { useAccessGroups?: boolean }).useAccessGroups = false;
@@ -5172,9 +5173,22 @@ describe("reaction continuation ingress", () => {
     }] }];
     await runMonitorOnce();
     expect(state.core.channel.reply.dispatchReplyWithBufferedBlockDispatcher).toHaveBeenCalledTimes(expectedDispatches);
-    if (paired) {
-      expect(state.core.channel.inbound.buildContext).toHaveReturnedWith(expect.objectContaining({ CommandAuthorized: true }));
-    }
+  });
+
+  it.each([
+    { dm: false, group: false, expected: 0 },
+    { dm: false, group: true, expected: 1 },
+    { dm: true, group: false, expected: 1 },
+  ])("does not use open-DM wildcard as stream command authority ($dm/$group)", async ({ dm, group, expected }) => {
+    Object.assign(state.account.config, { dmPolicy: "open", allowFrom: ["*"], groupPolicy: "open", groupAllowFrom: group ? ["user8@zlp.pubnerd.app"] : [] });
+    state.core.channel.commands.shouldHandleTextCommands.mockReturnValue(true);
+    state.core.channel.text.hasControlCommand.mockReturnValue(true);
+    state.pollResponses = [{ result: "success", events: [{ id: 1, type: "message",
+      message: { ...(dm ? makePrivateMessage(2205) : makeChannelMessage(group ? 2204 : 2203)), content: "/status" },
+    }] }];
+    await runMonitorOnce();
+    expect(state.core.channel.reply.dispatchReplyWithBufferedBlockDispatcher).toHaveBeenCalledTimes(expected);
+    if (expected) expect(state.core.channel.inbound.buildContext).toHaveReturnedWith(expect.objectContaining({ CommandAuthorized: true }));
   });
 
   it.each(["same", "realm", "bot"])("identity-scoped replay: %s identity", async (change) => {

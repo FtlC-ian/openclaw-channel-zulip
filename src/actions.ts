@@ -406,7 +406,7 @@ async function resolveZulipClient(cfg: OpenClawConfig, accountId?: string | null
   }
   return {
     account,
-    client: createZulipClient({ baseUrl, apiKey, email }),
+    client: createZulipClient({ baseUrl, apiKey, email, cfg }),
   };
 }
 

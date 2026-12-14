@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { bindingScope, durableBindings, type DurableRecord } from "./durable-bindings.js";
 import type { OpenClawPluginApi } from "../sdk.js";
 import { editZulipMessage, sendZulipPrivateMessage, sendZulipStreamMessage, shouldHandoffZulipMessage, type ZulipClient } from "./client.js";
+import { neutralizeUntrustedZulipWildcards } from "./outbound-guard.js";
 
 type Step = { step: string; status: "pending" | "in_progress" | "completed" };
 type Update = { revision: number | null; text: string; floor?: number };
@@ -20,7 +21,7 @@ export function validateProgressCardEvent(event: { toolName: string; params: unk
   const envelope = event.result as { details?: unknown } | undefined;
   const result = (envelope?.details ?? event.result) as { revision?: unknown; steps?: unknown } | undefined;
   if (!result || typeof result !== "object") return;
-  const markdown = typeof params.markdown === "string" ? params.markdown.trim() : "";
+  const markdown = typeof params.markdown === "string" ? neutralizeUntrustedZulipWildcards(params.markdown.trim()) : "";
   if (result.revision === null && result.steps === null) {
     if (!markdown && !plan.length) return { revision: null, text: "**Progress card** — cleared" };
     return;
@@ -31,7 +32,7 @@ export function validateProgressCardEvent(event: { toolName: string; params: unk
     const counts = result.steps as { completed?: unknown; total?: unknown } | undefined;
     if (!Array.isArray(params.plan) || !counts || counts.total !== plan.length || counts.completed !== plan.filter(item => item.status === "completed").length) return;
   }
-  return { revision: result.revision, text: ["**Progress card**", markdown, plan.map(item => `${item.status === "completed" ? "✅" : item.status === "in_progress" ? (activeEmoji ? `:${activeEmoji}:` : "▶") : "◻"} ${item.step}`).join("\n")].filter(Boolean).join("\n\n") };
+  return { revision: result.revision, text: ["**Progress card**", markdown, plan.map(item => `${item.status === "completed" ? "✅" : item.status === "in_progress" ? (activeEmoji ? `:${activeEmoji}:` : "▶") : "◻"} ${neutralizeUntrustedZulipWildcards(item.step)}`).join("\n")].filter(Boolean).join("\n\n") };
 }
 
 export class ZulipProgressCards {
@@ -109,7 +110,7 @@ export class ZulipProgressCards {
     if (hash === card.hash) { await this.checkpoint(card, update.floor ?? card.floor); return; }
     const oldMessageId = card.messageId && shouldHandoffZulipMessage(card.route.accountId, card.route.client.baseUrl, card.messageCreatedAt) ? card.messageId : undefined;
     if (card.messageId && !oldMessageId) {
-      try { await editZulipMessage(card.route.client, { messageId: card.messageId, content: update.text }); card.hash = hash; card.retry = 0; await this.checkpoint(card, update.floor ?? card.floor); return; }
+      try { await editZulipMessage(card.route.client, { messageId: card.messageId, content: update.text, credentialNotice: false }); card.hash = hash; card.retry = 0; await this.checkpoint(card, update.floor ?? card.floor); return; }
       catch (error) {
         const err = error as { status?: number; retryAfterMs?: number; name?: string; message?: string };
         if (err.status === 429 || err.status === 408 || err.status === 425 || (err.status !== undefined && err.status >= 500) || err.retryAfterMs !== undefined || err.name === "TypeError" || /network|socket|timed? out|fetch failed/iu.test(err.message ?? "")) {
@@ -128,8 +129,8 @@ export class ZulipProgressCards {
     const createdAt = Date.now();
     try {
       sent = conversation.kind === "dm"
-        ? await sendZulipPrivateMessage(card.route.client, { to: conversation.recipient, content: update.text, maxRetries: 0 })
-        : await sendZulipStreamMessage(card.route.client, { stream: conversation.stream, topic: conversation.topic, content: update.text, maxRetries: 0 });
+        ? await sendZulipPrivateMessage(card.route.client, { to: conversation.recipient, content: update.text, maxRetries: 0, credentialNotice: false })
+        : await sendZulipStreamMessage(card.route.client, { stream: conversation.stream, topic: conversation.topic, content: update.text, maxRetries: 0, credentialNotice: false });
     } catch (error) {
       // Only an explicit rejection can safely replay a POST without its receipt.
       // The compositor owns 429 timing rather than the transport's capped retry.
@@ -145,7 +146,7 @@ export class ZulipProgressCards {
       card.messageId = String(sent.id); card.messageCreatedAt = createdAt; card.hash = hash; card.retry = 0;
       await this.checkpoint(card, update.floor ?? card.floor);
       if (oldMessageId) {
-        try { await editZulipMessage(card.route.client, { messageId: oldMessageId, content: "**Progress card** — continued below ↓" }); }
+        try { await editZulipMessage(card.route.client, { messageId: oldMessageId, content: "**Progress card** — continued below ↓", credentialNotice: false }); }
         catch (error) { card.route.logDebug?.(`zulip: failed to mark old progress card continued: ${String(error)}`); }
       }
     }

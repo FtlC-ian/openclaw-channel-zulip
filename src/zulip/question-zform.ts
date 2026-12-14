@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { neutralizeUntrustedZulipWildcards } from "./outbound-guard.js";
 import { resolveZulipDirectConversation } from "./direct-message.js";
 import { randomBytes } from "node:crypto";
 import { bindingHash, bindingScope, durableBindings, type DurableRecord } from "./durable-bindings.js";
@@ -222,7 +223,7 @@ function resolveHeading(presentation: MessagePresentation | undefined): string {
 }
 
 function pollLine(value: string): string {
-  return value.replace(/[\s\x1c-\x1e\x85]+/gu, " ").trim();
+  return neutralizeUntrustedZulipWildcards(value).replace(/[\s\x1c-\x1e\x85]+/gu, " ").trim();
 }
 
 function pollAnswerHeading(value: string, sender: string): string {
@@ -286,7 +287,7 @@ function pollPresentation(presentation: MessagePresentation | undefined, buttons
     pollHeading: customInput && heading.length + hint.length <= MAX_TERMINAL_SUFFIX
       ? `${heading}${hint}` : heading.length > MAX_TERMINAL_SUFFIX
         ? `${heading.slice(0, MAX_TERMINAL_SUFFIX - 1)}…` : heading,
-    pollContext: prose.join("\n\n"),
+    pollContext: neutralizeUntrustedZulipWildcards(prose.join("\n\n")),
     pollOptions: optionText.map(pollOption),
   };
 }

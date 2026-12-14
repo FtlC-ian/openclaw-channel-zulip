@@ -13,6 +13,7 @@ import {
 import type { MessagePresentation, OpenClawConfig } from "../sdk.js";
 import { getZulipRuntime } from "../runtime.js";
 import { resolveZulipRuntimeAccount } from "./accounts.js";
+import { neutralizeUntrustedZulipWildcards } from "./outbound-guard.js";
 import { isZulipSessionTarget, normalizeLegacyZulipTarget, resolveZulipDestination } from "./destination.js";
 import { prependZulipRoutingNotice, resolveZulipSendDestination, type ZulipRoutingFallback } from "./routing-fallback.js";
 import {
@@ -86,6 +87,7 @@ export type ZulipSendOpts = {
   channelData?: ZulipChannelData;
   /** Reuse one recovery choice across all parts of a logical payload. */
   routingFallback?: ZulipRoutingFallback;
+  credentialNotice?: boolean;
 };
 
 export type ZulipSendResult = {
@@ -139,9 +141,9 @@ function presentationToZulipWidgetContent(
 export { presentationToZulipWidgetContent };
 
 export function pollToZulipWidgetContent(poll: PollInput): ZulipWidgetContent {
-  const heading = poll.question.trim();
+  const heading = neutralizeUntrustedZulipWildcards(poll.question.trim());
   const choices = poll.options
-    .map((option) => option.trim())
+    .map((option) => neutralizeUntrustedZulipWildcards(option.trim()))
     .filter(Boolean)
     .map((option) => ({
       type: "multiple_choice" as const,
@@ -252,6 +254,7 @@ export async function sendMessageZulip(
     baseUrl,
     email,
     apiKey,
+    cfg: opts.cfg,
     log: {
       retry: (event) => logger.warn?.("zulip api request retry", event),
       failure: (event) => logger.error?.("zulip api request failed", event),
@@ -458,8 +461,8 @@ export async function sendMessageZulip(
   });
   if (questionPreparation?.pollContent) {
     if (message) {
-      if (target.kind === "user") await sendZulipPrivateMessage(client, { to: target.email, content: message });
-      else await sendZulipStreamMessage(client, { stream: target.stream, topic: target.topic, content: message });
+      if (target.kind === "user") await sendZulipPrivateMessage(client, { to: target.email, content: message, credentialNotice: false });
+      else await sendZulipStreamMessage(client, { stream: target.stream, topic: target.topic, content: message, credentialNotice: false });
     }
     message = questionPreparation.pollContent;
   }
@@ -503,6 +506,7 @@ export async function sendMessageZulip(
       to: target.email,
       content: message,
       widgetContent: promptWidget,
+      credentialNotice: questionPreparation?.pollContent ? false : opts.credentialNotice,
     });
     messageId = response.id ? String(response.id) : "unknown";
   } else {
@@ -511,6 +515,7 @@ export async function sendMessageZulip(
       topic: target.topic,
       content: message,
       widgetContent: promptWidget,
+      credentialNotice: questionPreparation?.pollContent ? false : opts.credentialNotice,
     });
     messageId = response.id ? String(response.id) : "unknown";
   }
@@ -592,8 +597,9 @@ export async function sendPollZulip(
   poll: PollInput,
   opts: Omit<ZulipSendOpts, "presentation" | "channelData">,
 ): Promise<ZulipSendResult> {
-  return await sendMessageZulip(to, poll.question, {
+  return await sendMessageZulip(to, neutralizeUntrustedZulipWildcards(poll.question), {
     ...opts,
+    credentialNotice: false,
     channelData: {
       zulip: {
         widgetContent: pollToZulipWidgetContent(poll),

@@ -150,7 +150,7 @@ async function bindProgressRoute(params: ZulipOutboundSessionRouteParams, sessio
   const account = await resolveZulipRuntimeAccount({ cfg: params.cfg, accountId: params.accountId });
   if (!account.baseUrl || !account.email || !account.apiKey) return;
   const { zulipProgressCards } = await import("./zulip/progress-card.js");
-  zulipProgressCards.bind(sessionKey, { accountId: account.accountId, conversation, enabled: () => account.config.progressCard?.enabled === true, activeEmoji: () => account.config.progressCard?.activeEmoji, client: createZulipClient({ baseUrl: account.baseUrl, email: account.email, apiKey: account.apiKey }) });
+  zulipProgressCards.bind(sessionKey, { accountId: account.accountId, conversation, enabled: () => account.config.progressCard?.enabled === true, activeEmoji: () => account.config.progressCard?.activeEmoji, client: createZulipClient({ baseUrl: account.baseUrl, email: account.email, apiKey: account.apiKey, cfg: params.cfg }) });
 }
 
 export async function resolveZulipOutboundSessionRoute(
@@ -171,7 +171,7 @@ export async function resolveZulipOutboundSessionRoute(
     if (target.email.startsWith("group:")) {
       const runtimeAccount = await resolveZulipRuntimeAccount({ cfg: params.cfg, accountId: params.accountId });
       if (!runtimeAccount.apiKey) throw new Error("Zulip API key required to resolve a group DM");
-      const client = createZulipClient({ baseUrl: account.baseUrl, email: account.email, apiKey: runtimeAccount.apiKey });
+      const client = createZulipClient({ baseUrl: account.baseUrl, email: account.email, apiKey: runtimeAccount.apiKey, cfg: params.cfg });
       target.email = await resolveZulipPrivateRecipient(client, target.email);
     }
     const peer = {
@@ -214,7 +214,7 @@ export async function resolveZulipOutboundSessionRoute(
   if (!/^\d+$/.test(streamId)) {
     const runtimeAccount = await resolveZulipRuntimeAccount({ cfg: params.cfg, accountId: params.accountId });
     if (!runtimeAccount.apiKey) throw new Error("Zulip API key required to resolve a stream name");
-    const client = createZulipClient({ baseUrl: account.baseUrl, email: account.email, apiKey: runtimeAccount.apiKey });
+    const client = createZulipClient({ baseUrl: account.baseUrl, email: account.email, apiKey: runtimeAccount.apiKey, cfg: params.cfg });
     streamId = await resolveZulipStreamId(client, streamId);
   }
   streamId = String(Number(streamId));

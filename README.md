@@ -2,6 +2,58 @@
 
 Setting `actionTiers.messages: "off"` blocks shared/core outbound text, media, payload and poll delivery before credential resolution (including core-routed/scheduled sends). Normal inbound Zulip replies and lifecycle/progress messages use the internal reply path and remain enabled. The supported SDK provides no trusted tool-origin flag on outbound sends, so there is no payload-based bypass.
 
+## Outbound credentials and command authorization
+
+Outgoing message text, edits, upload captions, widget/poll text and topic names
+replace exact occurrences of resolved Zulip API keys from every configured
+account (including the environment-sourced default-account key), plus configured
+gateway auth token/password strings, with `[redacted]`. Zulip keys and gateway
+tokens must be at least eight characters (the sending client's own key is always
+guarded, regardless of length); operator-chosen gateway passwords must
+be at least sixteen. Shorter values are not guarded. Do not rely on this guard
+for dictionary secrets; use long random credentials. SecretRef-typed gateway
+token/password values are not resolved or covered.
+
+Clients seed the guard with immediately available credentials at construction.
+The monitor checks current config on each content/topic-bearing request and
+refreshes SecretRefs in the background when config changes. Sends never wait
+for a pending refresh: they use the last resolved set, current plain credentials
+and the sending key. Newly referenced secrets are covered once resolution finishes.
+The compiled matcher is reused while its resolved secret set is unchanged.
+Accounts whose credentials cannot be resolved retain their last-known keys, with
+one warning per account per process; an initially unresolved account has no known
+key to retain. Successful resolution replaces that account's old key immediately,
+without a grace period. Observed removal from config drops that account's keys.
+Gateway token/password strings follow the same replacement/removal policy;
+switching to an unresolved SecretRef retains a previously known string but does
+not resolve or guard the new reference. Failed config/background refreshes retain
+the available set and log a warning without error details. Each redacted
+request logs one warning without the credential. Ordinary messages, edits and
+captions also append this notice once, including when only their topic was redacted:
+
+> ⚠️ A credential was removed from this message.
+
+Progress cards and polls use redaction and the log warning without the appended
+notice. Topic/stream-name coverage is limited to POST `/messages`, PATCH
+`/messages/{id}`, POST `/typing`, POST `/users/me/subscriptions` (stream names and
+descriptions), and PATCH `/streams/{id}` (rename and description). Typing and
+stream-management requests do not add message content. Other topic-carrying
+endpoints, including `/user_topics`, `delete_topic`, and mark-topic-as-read, are
+not covered. A topic-only edit never adds or overwrites message content. If needed,
+message text is truncated to leave room for the notice within Zulip's
+10,000-character limit. This is an exact-match guard, not a generic secret scanner;
+uploaded file contents are not inspected. No host text-redaction API is required.
+
+Stream control commands use only the group authorizer: `groupAllowFrom`, falling
+back to configured `allowFrom` identities. DM pairing approvals and an open-DM
+`allowFrom: ["*"]` never grant stream command authority. Configure stream command
+users explicitly in `groupAllowFrom` (an explicit group wildcard still applies).
+DM command behavior is unchanged.
+
+Plugin-rendered progress-card and poll text neutralises Zulip wildcard mentions
+(`all`, `everyone`, `stream`, `channel`, `topic`, including silent forms) by
+inserting a zero-width space after `@`. Ordinary agent replies are not altered.
+
 ## Local-file upload security
 
 Local uploads require host media roots or an explicit absolute allowlist:

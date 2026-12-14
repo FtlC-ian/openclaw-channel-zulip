@@ -82,7 +82,7 @@ export function stripLeadingZulipApprovalBotMention(text: string, bot: { userId?
   return trimmed.slice(match[0].length);
 }
 
-export async function startZulipApprovalObserver(params: { cfg: OpenClawConfig; accountId: string; zulipClient?: ZulipClient; abortSignal?: AbortSignal; onError: (error: unknown) => void }): Promise<(() => void) & { restorationReady: Promise<boolean> }> {
+export async function startZulipApprovalObserver(params: { cfg: OpenClawConfig; accountId: string; zulipClient?: ZulipClient; abortSignal?: AbortSignal; onRestored?: () => void; onError: (error: unknown) => void }): Promise<(() => void) & { restorationReady: Promise<boolean> }> {
   if (params.abortSignal?.aborted) return Object.assign(() => {}, { restorationReady: Promise.resolve(false) });
   if (!resolveZulipApprovers(params.cfg, params.accountId).length) return Object.assign(() => {}, { restorationReady: Promise.resolve(true) });
   const { createOperatorApprovalsGatewayClient, startGatewayClientWhenEventLoopReady } = await import("openclaw/plugin-sdk/gateway-runtime");
@@ -97,9 +97,10 @@ export async function startZulipApprovalObserver(params: { cfg: OpenClawConfig; 
     onEvent: (event) => { void zulipApprovalReactions.observeTerminal(params.accountId, event).catch(params.onError); },
     onConnectError: (error) => { settle(false); params.onError(error); },
     onHelloOk: () => {
+      const restored = () => { settle(true); params.onRestored?.(); };
       if (params.zulipClient) void zulipApprovalReactions.restore({ ...params, client: params.zulipClient, request: (method) => client.request(method, {}) })
-        .then(() => settle(true), error => { settle(false); params.onError(error); });
-      else settle(true);
+        .then(restored, error => { settle(false); params.onError(error); });
+      else restored();
     },
   }).catch(error => { settle(false); throw error; });
   const stop = () => { settle(false); client.stop(); params.abortSignal?.removeEventListener("abort", stop); };

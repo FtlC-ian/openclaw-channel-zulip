@@ -2841,10 +2841,17 @@ export async function monitorZulipProvider(opts: MonitorZulipOpts = {}): Promise
     await reconcile(() => zulipQuestionZformStore.restore({ cfg, accountId: account.accountId, client, hostVersion: core.version }));
     const approvalObserver = await startZulipApprovalObserver({
       cfg, accountId: account.accountId, zulipClient: client, abortSignal: opts.abortSignal,
+      onRestored: () => {
+        approvalRestorationReady = true;
+        for (const id of heldApprovalReplayIds) {
+          deferredDurableRetryState.delete(id);
+          schedulePendingDurableReplay(id);
+        }
+      },
       onError: (error) => runtime.error?.(`zulip: approval terminal observer failed: ${String(error)}`),
     });
     stopApprovalObserver = approvalObserver;
-    approvalRestorationReady = await approvalObserver.restorationReady;
+    approvalRestorationReady = await approvalObserver.restorationReady || approvalRestorationReady;
 
     await replayPendingDurableInboundMessages();
 

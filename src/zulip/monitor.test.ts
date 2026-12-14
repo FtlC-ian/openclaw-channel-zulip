@@ -5950,6 +5950,31 @@ describe("reaction continuation ingress", () => {
       } finally { restore.mockRestore(); await fixture.dispose(); }
     });
 
+    it("retries held approvals immediately after a late observer restoration", async () => {
+      const fixture = await prepareApprovalReplay();
+      const controller = new AbortController();
+      state.autoAbort = false;
+      let hello!: () => void;
+      approvalObserverMocks.create.mockImplementationOnce(async options => {
+        hello = options.onHelloOk;
+        options.onConnectError(new Error("initial connect failed"));
+        return { stop: approvalObserverMocks.stop, request: approvalObserverMocks.request };
+      });
+      getZulipEventsWithRetryMock.mockImplementationOnce(() => new Promise(resolve => {
+        controller.signal.addEventListener("abort", () => resolve({ result: "success", events: [] }), { once: true });
+      }));
+      const runtime = { log: vi.fn(), error: vi.fn(), exit: vi.fn() };
+      const running = runMonitorOnce(controller, runtime);
+      try {
+        await vi.waitFor(() => expect(runtime.error).toHaveBeenCalledWith(expect.stringContaining("Approval restoration unavailable")));
+        expect(await fixture.raw.listPending({ limit: "all" })).toHaveLength(1);
+        hello();
+        await vi.waitFor(async () => expect(await fixture.raw.listPending({ limit: "all" })).toEqual([]));
+        expect(approvalGatewayMocks.resolve).toHaveBeenCalledTimes(1);
+        expect(state.core.channel.inbound.dispatch).not.toHaveBeenCalled();
+      } finally { controller.abort(); await running; await fixture.dispose(); }
+    });
+
     it.each(["failure", "timeout", "abort"])("retains replayed approval controls when observer restoration ends in %s", async mode => {
       const fixture = await prepareApprovalReplay();
       const approvals = await import("./approval-reactions.js");

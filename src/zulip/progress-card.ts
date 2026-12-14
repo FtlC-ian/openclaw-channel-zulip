@@ -1,12 +1,12 @@
 import { createHash } from "node:crypto";
 import { bindingScope, durableBindings, type DurableRecord } from "./durable-bindings.js";
 import type { OpenClawPluginApi } from "../sdk.js";
-import { editZulipMessage, sendZulipPrivateMessage, sendZulipStreamMessage, type ZulipClient } from "./client.js";
+import { editZulipMessage, sendZulipPrivateMessage, sendZulipStreamMessage, shouldHandoffZulipMessage, type ZulipClient } from "./client.js";
 
 type Step = { step: string; status: "pending" | "in_progress" | "completed" };
 type Update = { revision: number | null; text: string; floor?: number };
-export type CardRoute = { accountId: string; client: ZulipClient; enabled: () => boolean; activeEmoji?: () => string | undefined; conversation: { kind: "dm"; recipient: string } | { kind: "stream"; stream: string; topic: string } };
-type Card = { route: CardRoute; sessionKey: string; durable?: DurableRecord; floor: number; messageId?: string; hash?: string; calls: Set<string>; operation: Promise<void>; pending: Update[]; retry: number; timer?: ReturnType<typeof setTimeout> };
+export type CardRoute = { accountId: string; client: ZulipClient; enabled: () => boolean; activeEmoji?: () => string | undefined; logDebug?: (message: string) => void; conversation: { kind: "dm"; recipient: string } | { kind: "stream"; stream: string; topic: string } };
+type Card = { route: CardRoute; sessionKey: string; durable?: DurableRecord; floor: number; messageId?: string; messageCreatedAt?: number; hash?: string; calls: Set<string>; operation: Promise<void>; pending: Update[]; retry: number; timer?: ReturnType<typeof setTimeout> };
 
 export function validateProgressCardEvent(event: { toolName: string; params: unknown; result?: unknown; error?: unknown }, activeEmoji?: string): Update | undefined {
   if (event.toolName !== "progress_card" || event.error != null || !event.params || typeof event.params !== "object" || Array.isArray(event.params)) return;
@@ -62,7 +62,7 @@ export class ZulipProgressCards {
       if (!retried) { await this.recover(card, true); return; }
       card.pending.length = 0; this.cards.delete(card.sessionKey); return;
     }
-    card.durable = claimed; card.messageId = record.messageId; card.hash = record.hash; card.floor = Math.max(card.floor, record.revision ?? -1);
+    card.durable = claimed; card.messageId = record.messageId; card.messageCreatedAt = record.messageCreatedAt; card.hash = record.hash; card.floor = Math.max(card.floor, record.revision ?? -1);
   }
   async restore(route: Omit<CardRoute, "conversation">): Promise<void> {
     if (!route.enabled()) return;
@@ -76,7 +76,7 @@ export class ZulipProgressCards {
   private async checkpoint(card: Card, floor: number): Promise<void> {
     if (!card.messageId) return;
     const key = `card:${card.sessionKey}`;
-    const record = { kind: "card" as const, accountId: card.route.accountId, scope: bindingScope(card.route.client), messageId: card.messageId, sessionKey: card.sessionKey, revision: floor, hash: card.hash, conversation: card.route.conversation, expiresAt: Date.now() + 30 * 86400_000 };
+    const record = { kind: "card" as const, accountId: card.route.accountId, scope: bindingScope(card.route.client), messageId: card.messageId, messageCreatedAt: card.messageCreatedAt, sessionKey: card.sessionKey, revision: floor, hash: card.hash, conversation: card.route.conversation, expiresAt: Date.now() + 30 * 86400_000 };
     if (card.durable) { card.durable = { ...record, generation: card.durable.generation }; await durableBindings.save(key, card.durable); }
     else card.durable = await durableBindings.claim(key, record);
   }
@@ -107,7 +107,8 @@ export class ZulipProgressCards {
     if (card.durable && !await durableBindings.current(`card:${card.sessionKey}`, card.durable)) return;
     const hash = createHash("sha256").update(update.text).digest("hex");
     if (hash === card.hash) { await this.checkpoint(card, update.floor ?? card.floor); return; }
-    if (card.messageId) {
+    const oldMessageId = card.messageId && shouldHandoffZulipMessage(card.route.accountId, card.route.client.baseUrl, card.messageCreatedAt) ? card.messageId : undefined;
+    if (card.messageId && !oldMessageId) {
       try { await editZulipMessage(card.route.client, { messageId: card.messageId, content: update.text }); card.hash = hash; card.retry = 0; await this.checkpoint(card, update.floor ?? card.floor); return; }
       catch (error) {
         const err = error as { status?: number; retryAfterMs?: number; name?: string; message?: string };
@@ -124,6 +125,7 @@ export class ZulipProgressCards {
     }
     const conversation = card.route.conversation;
     let sent;
+    const createdAt = Date.now();
     try {
       sent = conversation.kind === "dm"
         ? await sendZulipPrivateMessage(card.route.client, { to: conversation.recipient, content: update.text, maxRetries: 0 })
@@ -139,7 +141,14 @@ export class ZulipProgressCards {
       }
       return;
     }
-    if (sent.id !== undefined) { card.messageId = String(sent.id); card.hash = hash; card.retry = 0; await this.checkpoint(card, update.floor ?? card.floor); }
+    if (sent.id !== undefined) {
+      card.messageId = String(sent.id); card.messageCreatedAt = createdAt; card.hash = hash; card.retry = 0;
+      await this.checkpoint(card, update.floor ?? card.floor);
+      if (oldMessageId) {
+        try { await editZulipMessage(card.route.client, { messageId: oldMessageId, content: "**Progress card** — continued below ↓" }); }
+        catch (error) { card.route.logDebug?.(`zulip: failed to mark old progress card continued: ${String(error)}`); }
+      }
+    }
   }
   private async drain(card: Card): Promise<void> {
     if (card.pending.length && !card.timer) await this.flush(card);

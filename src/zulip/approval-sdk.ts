@@ -20,12 +20,11 @@ export function markRenderedApproval(payload: ReplyPayload, binding: ApprovalBin
 }
 type Payload = Pick<ReplyPayload, "channelData" | "presentation">;
 const readTyped = readApprovalReactionPresentationBinding as (params: { payload: Payload }) => ApprovalBindingMetadata | null;
-const readMetadata = readApprovalDeliveryMetadata as (payload: Payload) => ApprovalBindingMetadata | null;
 export function readApprovalBinding({ payload }: { payload: Payload }): ApprovalBindingMetadata | null {
   const state = (payload.channelData?.execApproval as { state?: unknown } | undefined)?.state;
   if (state !== undefined && state !== "pending") return null;
-  const metadata = readMetadata(payload);
-  if (!metadata) return null;
+  const metadata = readApprovalDeliveryMetadata(payload);
+  if (!metadata || metadata.approvalKind !== "exec" && metadata.approvalKind !== "plugin") return null;
   const replyMetadata = getExecApprovalReplyMetadata(payload);
   if (replyMetadata && (replyMetadata.approvalId !== metadata.approvalId || replyMetadata.approvalKind !== metadata.approvalKind)) return null;
   if (!payload.presentation) {
@@ -38,7 +37,7 @@ export function readApprovalBinding({ payload }: { payload: Payload }): Approval
   if (!actions.every((action) => action?.type === "command")) return null;
   const commands = actions.map((action) => resolveMessagePresentationActionValue(action));
   if (commands.length !== metadata.allowedDecisions.length || new Set(commands).size !== commands.length) return null;
-  return metadata.allowedDecisions.every((decision) => commands.includes(`/approve ${metadata.approvalId} ${decision}`)) ? metadata : null;
+  return metadata.allowedDecisions.every((decision) => commands.includes(`/approve ${metadata.approvalId} ${decision}`)) ? { ...metadata, approvalKind: metadata.approvalKind } : null;
 }
 type CanonicalResolveApprovalOverGatewayParams = Parameters<typeof resolveApprovalOverGateway>[0] & { approvalKind: "exec" | "plugin"; resolveMethod?: never; allowPluginFallback?: never };
 export const settleApprovalReaction = settle as (params: {

@@ -1,4 +1,4 @@
-import { it, expect } from "vitest";
+import { it, expect, vi } from "vitest";
 import { DurableBindings, bindingScope, type DurableRecord } from "./durable-bindings.js";
 import { createZulipClient } from "./client.js";
 it("restart claims invalidate old writes and cleanup, without losing the card mapping", async () => {
@@ -23,4 +23,25 @@ it("restart claims invalidate old writes and cleanup, without losing the card ma
 it("missing optional state capability safely disables persistence", async () => {
   const bindings = new DurableBindings(async () => undefined);
   expect(await bindings.claim("draft", { kind: "draft", accountId: "default", scope: "hash", messageId: "42", expiresAt: 1 })).toBeUndefined();
+});
+it.each(["open", "observe"])("does not remove a durable record after cancellation during %s", async boundary => {
+  const record: DurableRecord = { kind: "approval", accountId: "default", scope: "hash", messageId: "42", generation: "old", expiresAt: Date.now() + 60000 };
+  let release!: () => void;
+  const pause = new Promise<void>(resolve => { release = resolve; });
+  let reached!: () => void;
+  const paused = new Promise<void>(resolve => { reached = resolve; });
+  const wait = async (name: string) => { if (name === boundary) { reached(); await pause; } };
+  const apply = vi.fn(async () => ({ status: "applied" as const }));
+  const bindings = new DurableBindings(async () => {
+    await wait("open");
+    return { lookup: async () => record, entries: async () => [{ key: "approval", value: record }], observe: async () => { await wait("observe"); return { value: record, comparison: "old" }; }, compareAndApply: apply };
+  });
+  let current = true;
+  const pending = bindings.remove("approval", record, () => current);
+  await paused;
+  current = false;
+  release();
+  await pending;
+  expect(apply).not.toHaveBeenCalled();
+  expect(await bindings.get("approval")).toBe(record);
 });

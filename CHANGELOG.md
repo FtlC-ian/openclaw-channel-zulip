@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+## 2026.12.1
+
+### Upgrade notes
+- **Stream command authority no longer comes from the DM allowlist** (#188). Stream control commands are authorized only by `groupAllowFrom`. When `groupAllowFrom` is empty or unset, they fall back to `allowFrom` with any `"*"` entry removed. A non-empty `groupAllowFrom` is used on its own, so users who are only in `allowFrom` lose stream command access. DM pairing approvals and an open-DM `"*"` no longer grant it. If you relied on `allowFrom: ["*"]` with `groupPolicy: "open"` and no `groupAllowFrom`, stream commands are now blocked; set `groupAllowFrom: ["*"]` explicitly to allow everyone again.
+- **Group DMs get their own sessions** (#183). A private message with two or more other people (three or more including the bot) is now its own conversation, keyed by the participant set, and replies go to the whole group. `dmPolicy`, `allowFrom` and pairing still apply to each sender. The message tool accepts `user:group:ID,ID` targets. Previously the bot replied only to the sender, in the sender's 1:1 session. 1:1 DMs are unchanged.
+- **Outbound credential guard** (#188). Before sending, the plugin replaces exact occurrences of every configured Zulip account API key (8+ characters; the sending account's own key is always guarded), the gateway token (8+ characters) and the gateway password (16+ characters) when those are plain strings (gateway SecretRefs aren't covered) with `[redacted]`, and ordinary messages, edits, captions and topics get a visible "⚠️ A credential was removed from this message." line. Progress cards and polls are redacted silently. See the README for covered endpoints and limits.
+- Topic history only includes messages from senders the stream allowlist authorizes, plus the bot (#180).
+- A turn that finishes with no visible reply and no deliberate silence now gets the error reaction instead of done (#181).
+
+### Features
+- **Sticky topic engagement** (opt-in, #184): `engagement: { enabled: true }` lets authorized follow-ups in a topic dispatch without a fresh mention until the topic has been idle for 30 minutes (`idleTtlMinutes`; each addressed or engaged turn resets the timer). `scope: "sender"` limits it to the sender who addressed the bot. Every follow-up still passes the sender's allowlist checks. A message that is exactly `/unlisten` (case-insensitive) ends it without starting a turn.
+- **Per-stream chat modes** (opt-in, #184): `streamOverrides` entries accept `chatmode` (`oncall`, `onmessage`, `onchar`) and their own `oncharPrefixes`.
+- **Progress card handoff** (#185): when a new revision arrives within 60 seconds of the realm's message edit limit, a fresh progress card is posted and the old one is marked "continued below". Realms with no edit limit, or a limit of 120 seconds or less, never hand off; an unknown limit is treated as 600 seconds.
+
+### Fixes
+- Remove the "missing scope: operator.admin" error on OpenClaw 2026.12.10+: approval restore no longer builds list calls from unsupported historical approval kinds (#176, #182).
+- Start the approval observer when approvers are added while the gateway runs, recover failed connects and restores with backoff, and treat malformed approval lists as errors (#172, #182).
+- Give ordinary Zulip API calls a 30-second per-attempt deadline; never retry a request after a response arrived or a POST/PATCH after it may have reached Zulip; uploads have no fixed deadline (#177, #180).
+- Keep paused accounts paused when setup runs again (#181); use the account's table mode for message-tool sends (#181).
+- Keep a typed choice held until OpenClaw has actually finalized the question (#174, #179).
+- Neutralize `@all`, `@everyone`, `@stream`, `@channel` and `@topic` wildcards in progress-card and poll text built from model or user input (#188).
+
+### Docs
+- README documents installing from ClawHub (`clawhub:@ftlc-ian/openclaw-channel-zulip`) or npm (`npm:openclaw-channel-zulip`); the bare package name no longer resolves on current hosts (#178).
+
 ## 2026.12.0
 
 ### Upgrade notes

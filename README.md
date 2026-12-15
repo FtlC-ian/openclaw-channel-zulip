@@ -190,9 +190,7 @@ asks for confirmation; pass `--force` in a non-interactive shell after reviewing
 the package. To pin a release, add `@<version>` (for example
 `npm:openclaw-channel-zulip@2026.12.0`).
 
-For an existing installation, use [`openclaw plugins update zulip`](#updating)
-instead of repeating the install; it follows the source the plugin was installed
-from.
+To update an existing installation, see [Updating](#updating).
 
 The project also has a separate ClawHub **skill**,
 [`openclaw-zulip-channel`](https://clawhub.ai/ftlc-ian/skills/openclaw-zulip-channel),
@@ -996,6 +994,7 @@ Common setups that intentionally produce no visible stream reply:
 - `chatmode: "oncall"` or `requireMention: true` means the bot only replies when it is mentioned.
 - `topics` or `streamTopics` filters only allow matching topics; messages in other topics are ignored.
 - A matching `streamOverrides` rule can disable the stream, change its mention requirement, or allow/exclude topics.
+- On OpenClaw 2026.12.12 and later with Decision assistance enabled, core can decide that an unmentioned message in an always-on stream doesn't need a reply and skip the agent turn. This is core's selective group participation, not the plugin: the gateway logs `visible channel turn dispatched with no queued reply payloads … cause=completed`. Mentions, commands and media always get a normal turn. To answer every message again, turn off Settings → Labs → Decision assistance (`agents.defaults.experimental.decisionAssistance: false`), which also disables other automatic Decision-assistance features.
 
 For the simplest “reply in monitored streams” setup, use `groupPolicy: "open"` with the stream listed in `streams`, then add mention or topic filters only after the basic path works.
 
@@ -1005,15 +1004,16 @@ For the simplest “reply in monitored streams” setup, use `groupPolicy: "open
 
 ### Tracked ClawHub or npm installation
 
-Update the existing install record by runtime plugin id:
+How an installed plugin gets a new release depends on how it was installed:
 
-```sh
-openclaw plugins update zulip
-```
+- **Unpinned** (`clawhub:@ftlc-ian/openclaw-channel-zulip` or `npm:openclaw-channel-zulip`, no version): after `openclaw update`, the Gateway's plugin maintenance installs the newest release shortly after the restart (verified on 2026.12.12: about 90 seconds later, with a hot reload that kept the Zulip event queue). `openclaw update`'s own output can still show the old plugin version.
+- **Pinned** (`…@2026.12.0`): stays on that version. To move it, rerun the install with the new version while the Gateway is running, for example `openclaw plugins install npm:openclaw-channel-zulip@2026.12.1 --force --accept-capabilities`.
 
-On OpenClaw 2026.10.3, a running Gateway applies saved plugin changes through
-runtime replacement. A saved installation/update is not proof that replacement
-was applied. Check the operation's final applied receipt or reported failure.
+`openclaw plugins update zulip` is offline-only on current hosts: with the Gateway running it refuses with "requires exclusive offline state ownership" and changes nothing. Use it only with the Gateway stopped.
+
+A running Gateway applies saved plugin changes through runtime replacement. A
+saved installation/update is not proof that replacement was applied. Check the
+operation's final applied receipt or reported failure.
 
 ### Saved changes, but replacement not applied / 60-second drain timeout
 

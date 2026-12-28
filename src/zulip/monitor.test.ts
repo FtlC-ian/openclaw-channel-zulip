@@ -6934,6 +6934,46 @@ describe("reaction continuation ingress", () => {
     });
   });
 
+  describe("polling error classification", () => {
+    it.each(["batch", "structured polling"])("does not replace the event queue for bad-queue text in a %s error", async source => {
+      const poll = getZulipEventsWithRetryMock.getMockImplementation()!;
+      const controller = new AbortController();
+      state.autoAbort = false;
+      let failed = false;
+      const runtime = { log: vi.fn((line: string) => {
+        if (source === "batch" && !failed && line.includes("poll ok")) { failed = true; throw new Error("Bad event queue in logging backend"); }
+      }), error: vi.fn(() => { controller.abort(); }), exit: vi.fn() };
+      if (source === "structured polling") {
+        const actual = await vi.importActual<typeof import("./client.js")>("./client.js");
+        const client = actual.createZulipClient({ baseUrl: "https://zulip.example", email: "bot@example.test", apiKey: "fixture",
+          fetchImpl: vi.fn(async () => new Response(JSON.stringify({ result: "error", code: "OTHER_ERROR", msg: "Bad event queue in upstream diagnostic" }), { status: 400, headers: { "content-type": "application/json" } })) });
+        getZulipEventsWithRetryMock.mockImplementationOnce(() => client.request("/events"));
+      }
+      else getZulipEventsWithRetryMock.mockResolvedValueOnce({ result: "success", events: [] });
+      getZulipEventsWithRetryMock.mockImplementationOnce(async () => { controller.abort(); return { result: "success", events: [] }; });
+      try {
+        await runMonitorOnce(controller, runtime);
+        expect(registerZulipQueueMock).toHaveBeenCalledTimes(1);
+        expect(runtime.error).toHaveBeenCalledWith(expect.stringContaining("zulip polling error"));
+      } finally { controller.abort(); getZulipEventsWithRetryMock.mockReset().mockImplementation(poll); }
+    });
+
+    it.each(["BAD_EVENT_QUEUE_ID", "OTHER_ERROR"])("handles real HTTP polling error code %s without text misclassification", async code => {
+      const poll = getZulipEventsWithRetryMock.getMockImplementation()!;
+      const actual = await vi.importActual<typeof import("./client.js")>("./client.js");
+      const client = actual.createZulipClient({ baseUrl: "https://zulip.example", email: "bot@example.test", apiKey: "fixture",
+        fetchImpl: vi.fn(async () => new Response(JSON.stringify({ result: "error", code, msg: code === "BAD_EVENT_QUEUE_ID" ? "queue unavailable" : "bad event queue in unrelated diagnostic" }), { status: 400, headers: { "content-type": "application/json" } })) });
+      const controller = new AbortController();
+      const runtime = { log: vi.fn(), error: vi.fn(() => controller.abort()), exit: vi.fn() };
+      getZulipEventsWithRetryMock.mockImplementationOnce((_client, params) => actual.getZulipEventsWithRetry(client, params))
+        .mockImplementationOnce(async () => { controller.abort(); return { result: "success", events: [] }; });
+      try {
+        await runMonitorOnce(controller, runtime);
+        expect(registerZulipQueueMock).toHaveBeenCalledTimes(code === "BAD_EVENT_QUEUE_ID" ? 2 : 1);
+      } finally { controller.abort(); getZulipEventsWithRetryMock.mockReset().mockImplementation(poll); }
+    });
+  });
+
   describe.skipIf(!onPinnedOpenClaw)("REAL-storage Phase A release gate", () => {
     it("counts enabled accounts and warns only once across monitor starts above capacity", async () => {
       vi.stubEnv("OPENCLAW_ALLOW_MULTI_GATEWAY", "");
@@ -6962,29 +7002,6 @@ describe("reaction continuation ingress", () => {
           expect(await store.entries()).toHaveLength(10);
         }
       } finally { await fixture.dispose(); }
-    });
-
-    it.each(["batch", "structured polling"])("does not replace the event queue for bad-queue text in a %s error", async source => {
-      const poll = getZulipEventsWithRetryMock.getMockImplementation()!;
-      const controller = new AbortController();
-      state.autoAbort = false;
-      let failed = false;
-      const runtime = { log: vi.fn((line: string) => {
-        if (source === "batch" && !failed && line.includes("poll ok")) { failed = true; throw new Error("Bad event queue in logging backend"); }
-      }), error: vi.fn(() => { controller.abort(); }), exit: vi.fn() };
-      if (source === "structured polling") {
-        const actual = await vi.importActual<typeof import("./client.js")>("./client.js");
-        const client = actual.createZulipClient({ baseUrl: "https://zulip.example", email: "bot@example.test", apiKey: "fixture",
-          fetchImpl: vi.fn(async () => new Response(JSON.stringify({ result: "error", code: "OTHER_ERROR", msg: "Bad event queue in upstream diagnostic" }), { status: 400, headers: { "content-type": "application/json" } })) });
-        getZulipEventsWithRetryMock.mockImplementationOnce(() => client.request("/events"));
-      }
-      else getZulipEventsWithRetryMock.mockResolvedValueOnce({ result: "success", events: [] });
-      getZulipEventsWithRetryMock.mockImplementationOnce(async () => { controller.abort(); return { result: "success", events: [] }; });
-      try {
-        await runMonitorOnce(controller, runtime);
-        expect(registerZulipQueueMock).toHaveBeenCalledTimes(1);
-        expect(runtime.error).toHaveBeenCalledWith(expect.stringContaining("zulip polling error"));
-      } finally { controller.abort(); getZulipEventsWithRetryMock.mockReset().mockImplementation(poll); }
     });
 
     const prepareApprovalReplay = async (ageMs = 0, eventAgeMs = ageMs, legacyReceipt = false) => {
@@ -7109,21 +7126,6 @@ describe("reaction continuation ingress", () => {
         expect(await fixture.raw.listPending({ limit: "all" })).toHaveLength(1);
         expect(approvalGatewayMocks.resolve).not.toHaveBeenCalled();
       } finally { restore.mockRestore(); await fixture.dispose(); }
-    });
-
-    it.each(["BAD_EVENT_QUEUE_ID", "OTHER_ERROR"])("handles real HTTP polling error code %s without text misclassification", async code => {
-      const poll = getZulipEventsWithRetryMock.getMockImplementation()!;
-      const actual = await vi.importActual<typeof import("./client.js")>("./client.js");
-      const client = actual.createZulipClient({ baseUrl: "https://zulip.example", email: "bot@example.test", apiKey: "fixture",
-        fetchImpl: vi.fn(async () => new Response(JSON.stringify({ result: "error", code, msg: code === "BAD_EVENT_QUEUE_ID" ? "queue unavailable" : "bad event queue in unrelated diagnostic" }), { status: 400, headers: { "content-type": "application/json" } })) });
-      const controller = new AbortController();
-      const runtime = { log: vi.fn(), error: vi.fn(() => controller.abort()), exit: vi.fn() };
-      getZulipEventsWithRetryMock.mockImplementationOnce((_client, params) => actual.getZulipEventsWithRetry(client, params))
-        .mockImplementationOnce(async () => { controller.abort(); return { result: "success", events: [] }; });
-      try {
-        await runMonitorOnce(controller, runtime);
-        expect(registerZulipQueueMock).toHaveBeenCalledTimes(code === "BAD_EVENT_QUEUE_ID" ? 2 : 1);
-      } finally { controller.abort(); getZulipEventsWithRetryMock.mockReset().mockImplementation(poll); }
     });
 
     it.each([false, true])("rechecks authorization after a late observer restoration (revoked: %s)", async revoked => {

@@ -83,13 +83,16 @@ References to removed assertions below are against baseline `46ae203`.
    reproduced. Failure counts vary with scheduling and source revision, so
    the old CI totals need not match today's baseline.
    Applied the existing `onPinnedOpenClaw` private-fixture guard (`:12-19`,
-   already used at `:6650`) to this suite at `:6937`. This deliberately does
+   already used at `:6650`) to this suite at `:6977`. This deliberately does
    **not** claim that the private fixture proves newer hosts' storage behavior.
    Its full release gate still runs on the immutable 2026.9.6 SDK build pin;
    public-SDK journal/monitor contracts and packed imports still run across hosts.
-   There are 48 cases in this suite; candidate host runs report 49 skips
-   including the pre-existing private core-cancellation skip, not 49 newly
-   passing storage contracts. The sync keyed-store helper in this fixture is
+   Four plugin-owned polling/error-classification cases were moved out of the
+   old 48-case suite into an unguarded suite at `:6937`, preserving their HTTP
+   error-code and misleading-text regressions on every host. The remaining
+   44 private-storage cases are gated; candidate runs report 45 skips including
+   the pre-existing private core-cancellation skip, not newly passing storage
+   contracts. The sync keyed-store helper in this fixture is
    deprecated upstream for removal after 2026-12-31; it has no production
    caller here and needs migration when the SDK build pin changes.
 
@@ -132,6 +135,12 @@ intermediate host since 9.6.
   Cross-host REAL-storage coverage is explicitly deferred, not replaced with
   a mock claimed to prove the host. A future cross-host storage harness should
   receive the queue through the actual plugin runtime API.
+* **Polling error classification:** the monitor/client boundary owns the four
+  misleading-text and real HTTP error-code cases. They remain unguarded and
+  preserve negative queue-replacement assertions, distinct from positive
+  recovery coverage. Independent review caught their initial accidental
+  inclusion in the pinned group; the correction moves them without changing
+  their assertions.
 * **Selector contract:** primary owner is the pure registry selector, with
   deterministic tag/time fixtures. A young head must not silently change the
   tested release line. Missing eligible releases fail, rather than selecting
@@ -148,7 +157,7 @@ Evidence root: `/Volumes/WorkingSpace/openclaw/tmp/zulip-compat-triage/`.
 * `logs/run-{49206700119,50721779828,52217711538}.log`: requested `gh run view --log-failed` output.
 * `logs/<version>-{install,build-before,test-before,smoke-install,smoke-before}.log`: baseline gates, with smoke run independently of unit failure.
 * `logs/<version>-{build-after,test-after,question-after}.log`: candidate gates.
-  Every host: 1593 Vitest passes, 49 explicit skips, 18 Node test passes.
+  Every host: 1597 Vitest passes, 45 explicit skips, 18 Node test passes.
   Pinned SDK: 1642 Vitest passes with no skips, 18 Node test passes.
 * `logs/<version>-{plugin-install,plugins-list,gateway,probe}.log`: isolated archive install and actual host load/register/start/stop evidence.
 * `gateway-probe.mjs`: exact isolated probe; `gateway-<version>/config.json`: probe configuration.

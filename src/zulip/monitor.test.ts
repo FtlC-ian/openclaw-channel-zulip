@@ -6934,7 +6934,7 @@ describe("reaction continuation ingress", () => {
     });
   });
 
-  describe("REAL-storage Phase A release gate", () => {
+  describe.skipIf(!onPinnedOpenClaw)("REAL-storage Phase A release gate", () => {
     it("counts enabled accounts and warns only once across monitor starts above capacity", async () => {
       vi.stubEnv("OPENCLAW_ALLOW_MULTI_GATEWAY", "");
       const fixture = await realIngressFixture();

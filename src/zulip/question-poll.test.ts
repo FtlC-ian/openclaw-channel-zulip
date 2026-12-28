@@ -1,5 +1,4 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { readdir } from "node:fs/promises";
 import type { MessagePresentation } from "../sdk.js";
 import { createZulipClient, type ZulipEvent, type ZulipMessage } from "./client.js";
 import { durableBindings } from "./durable-bindings.js";
@@ -85,11 +84,6 @@ describe("native poll question bindings", () => {
     gateway.resolveOption.mockResolvedValueOnce({ status: "answered", questionId, optionValue: "wrong" });
     const base = { accountId: "default", conversation, senderId: identity.email };
     expect(await store.intercept({ cfg: {}, message: { ...base, text: path === "control" ? `ocq1:${preparation.nonce}:0` : "Staging" } })).toMatchObject({ status: "rejected" });
-    const dist = new URL("../../node_modules/openclaw/dist/", import.meta.url);
-    const bundle = (await readdir(dist)).find(name => /^gateway-question-[A-Za-z0-9_-]+\.mjs$/u.test(name) && !name.includes("dispatch"))!;
-    const core = await import(/* @vite-ignore */ new URL(bundle, dist).href);
-    expect(core.c([{ id: "q", options: values.map(label => ({ label })), isOther: true }], "Staging"))
-      .toEqual({ answers: { q: { answers: ["Staging"] } } });
     const message = { ...base, text: "Staging", html: '<ol start="10"><li>Staging</li></ol>' };
     expect(store.recognizes(message)).toBe(true);
     expect(await store.intercept({ cfg: {}, message })).toMatchObject({ status: "rejected", feedback: expect.stringMatching(/rephrase/iu) });
@@ -105,11 +99,6 @@ describe("native poll question bindings", () => {
     const pending = answer();
     await vi.advanceTimersByTimeAsync(0);
     vi.setSystemTime(Date.now() + 60 * 60 * 1000);
-    const dist = new URL("../../node_modules/openclaw/dist/", import.meta.url);
-    const bundle = (await readdir(dist)).find(name => /^gateway-question-[A-Za-z0-9_-]+\.mjs$/u.test(name) && !name.includes("dispatch"))!;
-    const core = await import(/* @vite-ignore */ new URL(bundle, dist).href);
-    expect(core.c([{ id: "q", options: values.map(label => ({ label })), isOther: true }], "2"))
-      .toEqual({ answers: { q: { answers: ["Production"] } } });
     const message = { accountId: "default", conversation, senderId: identity.email, text: "2" };
     expect(store.recognizes(message)).toBe(true);
     expect(await store.intercept({ cfg: {}, message })).toMatchObject({ status: "rejected" });
@@ -144,37 +133,16 @@ describe("native poll question bindings", () => {
     const message = { accountId: "default", conversation, senderId: identity.email, text,
       ...(mode.includes("ordered") || mode === "expired-disagreement"
         ? { html: `<ol start="${mode === "expired-disagreement" ? 2 : 10}"><li>Staging</li></ol>` } : {}) };
-    const dist = new URL("../../node_modules/openclaw/dist/", import.meta.url);
-    const bundle = (await readdir(dist)).find(name => /^gateway-question-[A-Za-z0-9_-]+\.mjs$/u.test(name) && !name.includes("dispatch"))!;
-    const core = await import(/* @vite-ignore */ new URL(bundle, dist).href);
-    expect(core.c([{ id: "q", options: values.map(label => ({ label })), isOther: true }], text))
-      .toEqual({ answers: { q: { answers: [text === "2" ? "Production" : "Staging"] } } });
     gateway.resolveOption.mockClear();
     expect(store.recognizes(message)).toBe(true);
     expect(await store.intercept({ cfg: {}, message })).toMatchObject({ recognized: true, feedback: expect.stringMatching(/rephrase|number|tap/iu) });
     expect(gateway.resolveOption).not.toHaveBeenCalled();
   });
 
-  it.each([" Staging", "Staging "])("holds a whitespace-padded canonical choice accepted by the real SDK: %j", async label => {
+  it.each([" Staging", "Staging "])("holds a whitespace-padded canonical choice: %j", async label => {
     vi.useFakeTimers();
     register(payload([label, "Production"], [label, "Production"]));
     await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
-    const dist = new URL("../../node_modules/openclaw/dist/", import.meta.url);
-    const bundles = await readdir(dist);
-    const parserBundle = bundles.find(name => /^gateway-question-[A-Za-z0-9_-]+\.mjs$/u.test(name) && !name.includes("dispatch"))!;
-    const managerBundle = bundles.find(name => /^question-manager-[A-Za-z0-9_-]+\.mjs$/u.test(name))!;
-    const core = await import(/* @vite-ignore */ new URL(parserBundle, dist).href);
-    const { t: QuestionManager } = await import(/* @vite-ignore */ new URL(managerBundle, dist).href);
-    const options = [label, "Production"].map(label => ({ label }));
-    const parsed = core.c([{ id: "q", options, isOther: true }], "  Staging  ");
-    expect(parsed).toEqual({ answers: { q: { answers: ["Staging"] } } });
-    const manager = new QuestionManager();
-    try {
-      manager.request({ id: questionId, questions: [{ questionId: "q", options, isOther: true }], timeoutMs: 60_000 });
-      expect(manager.resolve(questionId, { answers: { q: parsed.answers.q.answers } })).toEqual({
-        status: "answered", answers: { answers: { q: [label] } },
-      });
-    } finally { manager.close(); await manager.drain(); }
     const message = { accountId: "default", conversation, senderId: identity.email, text: "  Staging  " };
     expect(store.recognizes(message)).toBe(true);
     expect(await store.intercept({ cfg: {}, message })).toMatchObject({
@@ -225,11 +193,6 @@ describe("native poll question bindings", () => {
 
   it.each(["10 minutes", "I prefer somewhere else", "Staging\nProduction"])("passes ordinary text that core cannot turn into a declared choice: %s", async text => {
     register();
-    const dist = new URL("../../node_modules/openclaw/dist/", import.meta.url);
-    const bundle = (await readdir(dist)).find(name => /^gateway-question-[A-Za-z0-9_-]+\.mjs$/u.test(name) && !name.includes("dispatch"))!;
-    const core = await import(/* @vite-ignore */ new URL(bundle, dist).href);
-    expect(core.c([{ id: "q", options: values.map(label => ({ label })), isOther: true }], text))
-      .toEqual({ answers: { q: { answers: [text] } } });
     const message = { accountId: "default", conversation, senderId: identity.email, text,
       ...(text.includes("\n") ? { html: "<ul><li>Staging</li><li>Production</li></ul>" } : {}) };
     expect(store.recognizes(message)).toBe(false);

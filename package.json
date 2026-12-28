@@ -51,7 +51,7 @@
     "manifest:sync": "tsc && node scripts/sync-plugin-manifest.mjs",
     "manifest:check": "tsc && node scripts/sync-plugin-manifest.mjs --check",
     "prepack": "npm run build",
-    "test": "vitest run src && node --test scripts/migrate-topic-sessions.test.mjs scripts/check-sdk-exports.test.mjs",
+    "test": "vitest run src && node --test scripts/migrate-topic-sessions.test.mjs scripts/check-sdk-exports.test.mjs scripts/select-compat-openclaw.test.mjs",
     "prepublishOnly": "npm run build",
     "test:hosts": "node --test scripts/approval-host-smoke.test.mjs"
   },
